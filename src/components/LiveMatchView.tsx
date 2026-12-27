@@ -1492,6 +1492,28 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
                   }
                 />
               </label>
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  fontSize: '0.82rem',
+                  color: 'var(--text-primary)',
+                  cursor: 'pointer',
+                  paddingTop: 2,
+                }}
+              >
+                <span>Tryb czarnych grotów (śledzenie na ciemnym sizalu)</span>
+                <input
+                  id="toggle-black-points"
+                  type="checkbox"
+                  checked={cvConfig.blackPointsMode !== false}
+                  onChange={(e) =>
+                    setCvConfig((c) => ({ ...c, blackPointsMode: e.target.checked }))
+                  }
+                />
+              </label>
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
               <button type="button" className="btn btn-primary btn-sm" onClick={handleCalibrateConditions}>

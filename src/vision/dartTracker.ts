@@ -383,6 +383,7 @@ export class DartVisionTracker {
               parallaxDir: this.parallaxDir,
               perspectiveSkew: this.perspectiveSkew,
               confidenceThreshold: 0.38,
+              blackPointsMode: this.config.blackPointsMode !== false,
             },
             3
           )
@@ -457,6 +458,7 @@ export class DartVisionTracker {
         parallaxDir: this.parallaxDir,
         perspectiveSkew: this.perspectiveSkew,
         confidenceThreshold: confThresh,
+        blackPointsMode: this.config.blackPointsMode !== false,
       },
       slotsLeft
     );

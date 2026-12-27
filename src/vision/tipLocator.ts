@@ -343,6 +343,8 @@ export interface TipLocateOptions {
   parallaxDir?: Point2D | null;
   perspectiveSkew?: number;
   confidenceThreshold?: number;
+  /** Enable 1D dark-trough & black-on-black sisal tracing for matte-black coated steel points */
+  blackPointsMode?: boolean;
 }
 
 /**
@@ -734,10 +736,177 @@ function analyzeSingleDartCluster(
 
   const flightX = refMeanX + refUx * flightT;
   const flightY = refMeanY + refUy * flightT;
+  const preTraceLen = Math.hypot(tipX - flightX, tipY - flightY);
+
+  // 5. BLACK POINTS (CZARNE GROTY) SPECIALIZED 1D RAY-TRACER
+  // Solves two physical challenges unique to matte-black steel points:
+  //  (a) Over Cream/Red/Green sisal: thin 2px black points blur into alpha ~0.28..0.55 and can be clipped
+  //      by shadow suppression. Probing strictly along the known 1D barrel axis (refUx, refUy) and comparing
+  //      the centerline against flanking sisal at ±5px recovers the exact dark trough while rejecting broad shadows!
+  //  (b) Over Matte-Black sisal (Single 20, 18, 13, 10, 2, 3, 7, 8, 14, 12): a black point has ~0 contrast
+  //      against black sisal, leaving a blunt barrel nose (>= 4.2px wide). We project the physically expected
+  //      exposed point (~21% of visible barrel+flight) along the exact centerline, stopping before any bright
+  //      segment/wire unless a dark trough confirms the point crossed into it!
+  if (options.blackPointsMode !== false && preTraceLen >= 14) {
+    const { refLuma, lumaDiff, alphaMap, meanLuma } = analysis;
+    const lumaScale = Math.max(0.52, Math.min(1.15, meanLuma / 105));
+    const perpX = -refUy;
+    const perpY = refUx;
+
+    const sampleIdx = (x: number, y: number): number => {
+      const ix = Math.round(x);
+      const iy = Math.round(y);
+      if (ix < 2 || ix >= W - 2 || iy < 2 || iy >= W - 2) return -1;
+      return iy * W + ix;
+    };
+
+    // Check whether the detected front end is already a bright/silver steel point!
+    // Silver/chrome points are genuinely bright (curL > 62*lumaScale AND brighter than sisal),
+    // whereas a dark tungsten barrel over matte-black sisal is still dark (curL ~25..40) despite +12 dL!
+    let frontDL = 0;
+    let frontCurL = 0;
+    let frontSamples = 0;
+    for (let s = 0; s <= 4; s++) {
+      const k = sampleIdx(tipX - refUx * s, tipY - refUy * s);
+      if (k >= 0) {
+        frontDL += lumaDiff[k];
+        frontCurL += refLuma[k] + lumaDiff[k];
+        frontSamples++;
+      }
+    }
+    const frontMeanDL = frontSamples > 0 ? frontDL / frontSamples : 0;
+    const frontMeanCurL = frontSamples > 0 ? frontCurL / frontSamples : 0;
+    const frontIsBrightSilver =
+      frontSamples > 0 && frontMeanDL > 10 * lumaScale && frontMeanCurL > 62 * lumaScale;
+
+    const probeDarkTrough = (px: number, py: number): { isBlackPoint: boolean; refL: number } => {
+      const cIdx = sampleIdx(px, py);
+      if (cIdx < 0) return { isBlackPoint: false, refL: 128 };
+      const refL = refLuma[cIdx];
+
+      // Minimum luma drop & alpha across tight 3px centerline (-1, 0, +1 px perpendicular)
+      let centerDL = lumaDiff[cIdx];
+      let centerAlpha = alphaMap[cIdx];
+      let centerNcc = analysis.nccDissimilarity[cIdx];
+      for (const off of [-1, 1]) {
+        const k = sampleIdx(px + perpX * off, py + perpY * off);
+        if (k >= 0) {
+          if (lumaDiff[k] < centerDL) centerDL = lumaDiff[k];
+          if (alphaMap[k] < centerAlpha) centerAlpha = alphaMap[k];
+          if (analysis.nccDissimilarity[k] > centerNcc) centerNcc = analysis.nccDissimilarity[k];
+        }
+      }
+
+      // Flanking sisal ±5px left and right of the needle (immune to broad lamp shadows!)
+      const lIdx = sampleIdx(px + perpX * -5, py + perpY * -5);
+      const rIdx = sampleIdx(px + perpX * 5, py + perpY * 5);
+      if (lIdx < 0 || rIdx < 0) return { isBlackPoint: false, refL };
+      const flankL = lumaDiff[lIdx];
+      const flankR = lumaDiff[rIdx];
+      const avgFlank = 0.5 * (flankL + flankR);
+      const troughDepth = avgFlank - centerDL;
+
+      const bothFlanksBrighter = centerDL < flankL - 6.0 && centerDL < flankR - 6.0;
+
+      // Strict matte-black opacity gate: a real matte-black coated steel point over cream/red/green sisal
+      // drops alpha < 0.41 with deep localized trough, whereas broad side-lamp cast shadows fail troughDepth!
+      const isBlackPoint =
+        refL > 28 * lumaScale &&
+        centerDL < -12 * lumaScale &&
+        centerAlpha < 0.41 &&
+        troughDepth > 10.5 * lumaScale &&
+        (bothFlanksBrighter || centerNcc > 0.32 || centerAlpha < 0.26);
+
+      return { isBlackPoint, refL };
+    };
+
+    // Measure actual front-end cross-sectional width (blunt barrel nose vs tapered steel needle)
+    let noseMinP = Infinity;
+    let noseMaxP = -Infinity;
+    let noseCount = 0;
+    for (let i = 0; i < validTips.length; i++) {
+      if (validTips[i].t >= tipT - 8) {
+        if (validTips[i].perp < noseMinP) noseMinP = validTips[i].perp;
+        if (validTips[i].perp > noseMaxP) noseMaxP = validTips[i].perp;
+        noseCount++;
+      }
+    }
+    const frontNoseWidth = noseCount >= 3 ? noseMaxP - noseMinP + 1 : 0;
+
+    if (!frontIsBrightSilver) {
+      // Stage 5A: Trace visible opaque black point trough over cream/red/green sisal
+      const maxTraceMm = Math.min(32, Math.max(10, Math.round(preTraceLen * 0.38)));
+      let bestStep = 0;
+      let missStreak = 0;
+      for (let step = 1; step <= maxTraceMm; step++) {
+        const px = tipX + refUx * step;
+        const py = tipY + refUy * step;
+        const probe = probeDarkTrough(px, py);
+        if (probe.isBlackPoint) {
+          bestStep = step;
+          missStreak = 0;
+        } else {
+          missStreak++;
+          if (missStreak > 2) break;
+        }
+      }
+
+      if (bestStep > 0) {
+        tipX += refUx * bestStep;
+        tipY += refUy * bestStep;
+      }
+
+      // Stage 5B: Black point embedded in MATTE-BLACK sisal (0 pixel contrast!)
+      // Activate if Stage 5A did not already trace a full point, the front is NOT bright silver,
+      // and matte-black sisal lies immediately ahead along the refined barrel axis!
+      // Combine visible dart length AND 3D side-tripod perspectiveSkew so hidden black flights on the
+      // black surround never underestimate the exposed black steel point!
+      const skewPointMm = options.perspectiveSkew ? Math.round(6 + options.perspectiveSkew * 145) : 0;
+      const expectedPointMm = Math.min(
+        26,
+        Math.max(6, Math.round(preTraceLen * 0.22), skewPointMm)
+      );
+      const remainingPointMm = expectedPointMm - bestStep;
+      if (remainingPointMm >= 4 && (frontNoseWidth >= 3.0 || bestStep > 0)) {
+        const darkSisalThresh = Math.max(22, meanLuma * 0.46);
+        let darkAhead = 0;
+        let checkedAhead = 0;
+        for (let step = 2; step <= 10; step++) {
+          const idx = sampleIdx(tipX + refUx * step, tipY + refUy * step);
+          if (idx >= 0) {
+            checkedAhead++;
+            if (refLuma[idx] < darkSisalThresh) darkAhead++;
+          }
+        }
+
+        if (checkedAhead >= 5 && darkAhead / checkedAhead >= 0.75) {
+          const brightExitThresh = Math.max(28, meanLuma * 0.62);
+          let blackAdvance = 0;
+          for (let step = 1; step <= remainingPointMm; step++) {
+            const px = tipX + refUx * step;
+            const py = tipY + refUy * step;
+            const probe = probeDarkTrough(px, py);
+            if (probe.refL < brightExitThresh) {
+              blackAdvance = step;
+            } else if (probe.isBlackPoint) {
+              blackAdvance = step;
+            } else {
+              break;
+            }
+          }
+          if (blackAdvance > 0) {
+            tipX += refUx * blackAdvance;
+            tipY += refUy * blackAdvance;
+          }
+        }
+      }
+    }
+  }
+
   const dartLengthMm = Math.hypot(tipX - flightX, tipY - flightY);
 
-  // Final physical length check after contiguous truncation
-  if (dartLengthMm < 10 || dartLengthMm > 170) return null;
+  // Final physical length check after contiguous truncation & black-point trace
+  if (dartLengthMm < 10 || dartLengthMm > 176) return null;
 
   const score = scoreFromCanonicalPoint(tipX, tipY, ringScale);
 

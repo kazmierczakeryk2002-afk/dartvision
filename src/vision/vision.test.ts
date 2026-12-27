@@ -20,6 +20,8 @@ import {
   analyzeDartDifference,
 } from './shadowInvariant';
 import {
+  DART_STYLE_PRESETS,
+  build3DSideTripodCamera,
   generateSyntheticCanonicalBoard,
   makeSimulatedDart,
   renderSimulatedDartsOnBoard,
@@ -496,5 +498,87 @@ describe('Multi-system shadow-invariant & low-light dart detection', () => {
     tracker.evaluateSettledFrame(bumpedEmpty, 3500);
     expect(pulloutCount).toBe(1);
     expect(tracker.getState()).toBe('IDLE_READY');
+  });
+
+  it('accurately detects matte-black coated steel points (czarne groty) on cream, red, green, AND matte-black sisal segments', () => {
+    const blackPointStyle =
+      DART_STYLE_PRESETS.find((p) => p.id === 'black-point-pro') ?? DART_STYLE_PRESETS[1];
+    const cam = build3DSideTripodCamera({ yawDeg: -42, pitchDeg: -8, distanceMm: 830 });
+    const bundle = buildHomographyBundle(cam.pointsNorm, cam.frameW, cam.frameH)!;
+
+    const env = {
+      lightLevel: 0.48,
+      isoNoise: 4.5,
+      shadowAngleDeg: 35,
+      shadowStrength: 0.54,
+      shadowLengthScale: 1.15,
+      exposureShift: 1.05,
+      sideLampGradient: 0.22,
+    };
+
+    const cleanBoard = generateSyntheticCanonicalBoard(
+      { lightLevel: env.lightLevel, sideLampGradient: env.sideLampGradient },
+      9090
+    );
+    const refStack = new FrameStacker();
+    for (let f = 0; f < 6; f++) {
+      refStack.addFrame(renderSimulatedDartsOnBoard(cleanBoard, [], { ...env, exposureShift: 1.0 }, 20 + f));
+    }
+    const { rgb: refRGB, metrics } = refStack.finalize();
+
+    // Test every segment color including MATTE-BLACK Single 20 and Single 18!
+    const targets = [
+      { name: 'T20 (Red)', pt: polarToCanonical(0, 103), expected: 'T20', maxErr: 5.0 },
+      { name: 'D16 (Green)', pt: polarToCanonical(234, 166), expected: 'D16', maxErr: 5.0 },
+      { name: 'Single 5 (Cream)', pt: polarToCanonical(342, 132), expected: '5', maxErr: 6.0 },
+      { name: 'Single 20 (Black sisal)', pt: polarToCanonical(0, 135), expected: '20', maxErr: 7.5 },
+      { name: 'Single 18 (Black sisal)', pt: polarToCanonical(36, 135), expected: '18', maxErr: 7.5 },
+    ];
+
+    for (let idx = 0; idx < targets.length; idx++) {
+      const target = targets[idx];
+      const proj = cam.projectDartToCanonical(target.pt, 140);
+      const dart = makeSimulatedDart(
+        target.pt,
+        proj.leanAngleDeg,
+        proj.lengthMm,
+        blackPointStyle.flightColor,
+        blackPointStyle
+      );
+
+      const throwStack = new FrameStacker();
+      for (let f = 0; f < 6; f++) {
+        throwStack.addFrame(
+          renderSimulatedDartsOnBoard(cleanBoard, [dart], env, 400 + idx * 20 + f)
+        );
+      }
+      const { rgb: currRGB } = throwStack.finalize();
+
+      const analysis = analyzeDartDifference(currRGB, refRGB, {
+        ...DEFAULT_DETECTION_CONFIG,
+        noiseSigma: metrics.noiseSigma,
+        stackedFrames: 6,
+        blackPointsMode: true,
+      });
+
+      const det = locateDartTip(analysis, {
+        ringScale: 1.0,
+        parallaxDir: bundle.parallaxDir,
+        perspectiveSkew: bundle.perspectiveSkew,
+        blackPointsMode: true,
+      });
+
+      expect(det).not.toBeNull();
+      if (!det) continue;
+
+      const err = Math.hypot(det.tip.x - target.pt.x, det.tip.y - target.pt.y);
+      expect(det.score.label, `${target.name} (err=${err.toFixed(2)}mm)`).toBe(target.expected);
+      expect(
+        err,
+        `${target.name} -> ${det.score.label} det=(${det.tip.x.toFixed(1)},${det.tip.y.toFixed(
+          1
+        )}) target=(${target.pt.x.toFixed(1)},${target.pt.y.toFixed(1)}) len=${det.dartLengthMm.toFixed(1)}`
+      ).toBeLessThan(target.maxErr);
+    }
   });
 });

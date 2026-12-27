@@ -70,6 +70,8 @@ export interface DetectionConfig {
   stackedFrames?: number;
   /** Low-light boost enabled */
   lowLightMode: boolean;
+  /** Enhanced optical & geometric tracing for matte-black coated steel points (czarne groty) */
+  blackPointsMode?: boolean;
 }
 
 export const DEFAULT_DETECTION_CONFIG: DetectionConfig = {
@@ -78,6 +80,7 @@ export const DEFAULT_DETECTION_CONFIG: DetectionConfig = {
   noiseSigma: 3.0,
   stackedFrames: 6,
   lowLightMode: true,
+  blackPointsMode: true,
 };
 
 /**
@@ -98,6 +101,7 @@ export function buildAutoCalibratedConfig(
     noiseSigma: metrics.noiseSigma,
     stackedFrames: veryDark ? 6 : lowLight ? 5 : 3,
     lowLightMode: lowLight || veryDark,
+    blackPointsMode: true,
   };
 }
 
@@ -110,6 +114,12 @@ export interface ForegroundAnalysis {
   gradInnovation: Float32Array;
   /** Local 5x5 NCC structural dissimilarity (1 - NCC), 0..1 */
   nccDissimilarity: Float32Array;
+  /** Reference luma map (0..255) for black-on-black sisal & dark-trough point tracing */
+  refLuma: Float32Array;
+  /** Signed luma difference (curL - refL) after alignment & local illumination normalization */
+  lumaDiff: Float32Array;
+  /** Horprasert brightness ratio alpha (cur / ref) per pixel */
+  alphaMap: Float32Array;
   /** Number of pixels rejected specifically as side-lamp cast shadow */
   shadowPixelsRejected: number;
   /** Global exposure gain applied to align current frame with reference */
@@ -770,10 +780,21 @@ export function analyzeDartDifference(
       //     keeps real shadows above alpha ~0.24, whereas matte-black darts on cream drop below alpha ~0.22!)
       //  2) Chromaticity-preserving: currRGB lies tightly on the ray alpha * refRGB (low cd)
       //  3) Smooth penumbra edges create mild Sobel/NCC ramps, NEVER crisp chromatic or extreme texture breaks!
+      //  4) Black-Points rescue: a razor-thin 2px matte-black point on bright cream/red/green sisal gets
+      //     partially blended to alpha ~0.25..0.44 by bilinear resampling, yet produces a sharp NCC/Sobel ridge!
+      const blackPoints = config.blackPointsMode !== false;
       const isDarkened = alpha >= 0.24 && alpha <= 0.95 && dL < -(2.5 * lumaScale + sigmaDiff * 0.85);
       const chromaPreserved = cd < cdThreshold * (1.35 * shadowStr);
+      const isSharpBlackNeedle =
+        blackPoints &&
+        inScoringZone &&
+        alpha < 0.44 &&
+        refL[p] > 38 * lumaScale &&
+        (nccD > 0.36 || gInnov > localGradThresh * 1.28);
       const penumbraSoftEdge =
-        nccD < 0.48 * shadowStr && gInnov < localGradThresh * (1.85 * shadowStr);
+        !isSharpBlackNeedle &&
+        nccD < 0.48 * shadowStr &&
+        gInnov < localGradThresh * (1.85 * shadowStr);
 
       if (isDarkened && chromaPreserved && penumbraSoftEdge) {
         shadowMask[p] = 1;
@@ -805,15 +826,18 @@ export function analyzeDartDifference(
         brightScore = Math.max(0, Math.min(1, (dL - sigmaDiff * 2.1) / ((20 * lumaScale + 4) / sens)));
       }
 
-      // Deep opaque occlusion (matte-black stealth darts, black shafts/flights over cream/red/green sisal!)
-      // Even without chromatic shift, an opaque black object drops alpha < 0.26 with sharp edges or texture loss.
+      // Deep opaque occlusion (matte-black stealth darts, black points, black shafts/flights over sisal!)
+      // Even without chromatic shift, an opaque black object drops alpha deeply with sharp edges or texture loss.
       let deepOcclusionScore = 0;
+      const blackAlphaCap = blackPoints ? 0.36 : 0.28;
       if (
-        alpha < 0.28 &&
+        alpha < blackAlphaCap &&
         refL[p] > 28 * lumaScale &&
-        (gInnov > localGradThresh * 0.52 || nccD > 0.20 || alpha < 0.19)
+        (gInnov > localGradThresh * 0.48 || nccD > 0.20 || alpha < 0.20)
       ) {
-        deepOcclusionScore = Math.max(0, Math.min(1, (0.30 - alpha) / 0.16)) * 0.92;
+        deepOcclusionScore =
+          Math.max(0, Math.min(1, (blackAlphaCap + 0.02 - alpha) / (blackPoints ? 0.20 : 0.16))) *
+          0.94;
       }
 
       let fused =
@@ -827,7 +851,7 @@ export function analyzeDartDifference(
         (cdScore * 0.32 + gradScore * 0.34 + nccScore * 0.34) * 0.55;
 
       // Extra attenuation for any mild darkened chromaticity-preserving pixel that barely cleared penumbra gate
-      if (isDarkened && chromaPreserved) {
+      if (isDarkened && chromaPreserved && !isSharpBlackNeedle) {
         fused *= 0.35 / shadowStr;
         if (fused < 0.26) {
           shadowMask[p] = 1;
@@ -851,6 +875,9 @@ export function analyzeDartDifference(
     shadowMask,
     gradInnovation,
     nccDissimilarity,
+    refLuma: refL,
+    lumaDiff: lumaDiffMap,
+    alphaMap,
     shadowPixelsRejected,
     exposureGain: gains,
     meanLuma,
