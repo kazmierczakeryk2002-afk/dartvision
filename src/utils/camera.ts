@@ -11,6 +11,16 @@ export interface CameraCapabilities {
   hasTorch: boolean;
   zoomRange: { min: number; max: number; step: number } | null;
   exposureRange: { min: number; max: number; step: number } | null;
+  focusModes: string[];
+  exposureModes: string[];
+  whiteBalanceModes: string[];
+}
+
+export interface CameraLockStatus {
+  focusLocked: boolean;
+  exposureLocked: boolean;
+  whiteBalanceLocked: boolean;
+  details: string;
 }
 
 export interface CameraSession {
@@ -25,6 +35,9 @@ interface ExtendedCapabilities extends MediaTrackCapabilities {
   torch?: boolean;
   zoom?: { min: number; max: number; step: number };
   exposureCompensation?: { min: number; max: number; step: number };
+  focusMode?: string[];
+  exposureMode?: string[];
+  whiteBalanceMode?: string[];
 }
 
 export function isLikelyInAppBrowser(): boolean {
@@ -50,15 +63,24 @@ export function formatCameraErrorPolish(err: unknown): string {
   }
 
   if (name === 'NotReadableError' || name === 'TrackStartError') {
-    return 'Kamera jest zajęta przez inną aplikację. Zamknij inne aplikacje używające aparatu i spróbuj ponownie.';
+    return 'Kamera jest zajęta przez inną aplikację. Zamknij inne aplikacje użyające aparatu i spróbuj ponownie.';
   }
 
   return msg || 'Nie udało się uruchomić kamery. Sprawdź uprawnienia w przeglądarce.';
 }
 
 async function requestStreamWithFallbacks(preferredDeviceId?: string): Promise<MediaStream> {
+  // Progressive fallbacks (NO strict `min` width or `max` frameRate that break portrait Android!)
   const attempts: MediaStreamConstraints[] = preferredDeviceId
     ? [
+        {
+          video: {
+            deviceId: { exact: preferredDeviceId },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+          },
+          audio: false,
+        },
         {
           video: {
             deviceId: { exact: preferredDeviceId },
@@ -75,7 +97,16 @@ async function requestStreamWithFallbacks(preferredDeviceId?: string): Promise<M
         { video: true, audio: false },
       ]
     : [
-        // Attempt 1: Crisp 720p rear camera (NO strict `min` width or `max` fps that break Android portrait!)
+        // Attempt 1: Preferred 1080p rear camera for thin ~2mm steel points
+        {
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+          },
+          audio: false,
+        },
+        // Attempt 2: Crisp 720p rear camera fallback
         {
           video: {
             facingMode: { ideal: 'environment' },
@@ -84,12 +115,12 @@ async function requestStreamWithFallbacks(preferredDeviceId?: string): Promise<M
           },
           audio: false,
         },
-        // Attempt 2: Plain rear camera without resolution hints
+        // Attempt 3: Plain rear camera without resolution hints
         {
           video: { facingMode: 'environment' },
           audio: false,
         },
-        // Attempt 3: Universal fallback (any available camera)
+        // Attempt 4: Universal fallback (any available camera)
         {
           video: true,
           audio: false,
@@ -135,9 +166,14 @@ export async function startRearCamera(
   }
 
   const settings = track.getSettings();
-  const caps = (typeof track.getCapabilities === 'function'
-    ? track.getCapabilities()
-    : {}) as ExtendedCapabilities;
+  let caps: ExtendedCapabilities = {};
+  try {
+    if (typeof track.getCapabilities === 'function') {
+      caps = track.getCapabilities() as ExtendedCapabilities;
+    }
+  } catch {
+    caps = {};
+  }
 
   const capabilities: CameraCapabilities = {
     hasTorch: Boolean(caps.torch),
@@ -155,6 +191,9 @@ export async function startRearCamera(
           step: caps.exposureCompensation.step ?? 0.25,
         }
       : null,
+    focusModes: Array.isArray(caps.focusMode) ? caps.focusMode : [],
+    exposureModes: Array.isArray(caps.exposureMode) ? caps.exposureMode : [],
+    whiteBalanceModes: Array.isArray(caps.whiteBalanceMode) ? caps.whiteBalanceMode : [],
   };
 
   return {
@@ -227,6 +266,81 @@ export async function applyCameraTrackConstraint(
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Lock focus, exposure, and white balance after board calibration (only when supported by capabilities).
+ * Never throws on Safari / iOS WebKit builds that omit these capabilities.
+ */
+export async function lockCameraSettings(track: MediaStreamTrack): Promise<CameraLockStatus> {
+  let caps: ExtendedCapabilities = {};
+  try {
+    if (typeof track.getCapabilities === 'function') {
+      caps = track.getCapabilities() as ExtendedCapabilities;
+    }
+  } catch {
+    caps = {};
+  }
+
+  let focusLocked = false;
+  let exposureLocked = false;
+  let whiteBalanceLocked = false;
+
+  const focusModes = Array.isArray(caps.focusMode) ? caps.focusMode : [];
+  if (focusModes.includes('manual')) {
+    focusLocked = await applyCameraTrackConstraint(track, { focusMode: 'manual' });
+  } else if (focusModes.includes('single-shot')) {
+    focusLocked = await applyCameraTrackConstraint(track, { focusMode: 'single-shot' });
+  }
+
+  const exposureModes = Array.isArray(caps.exposureMode) ? caps.exposureMode : [];
+  if (exposureModes.includes('manual')) {
+    exposureLocked = await applyCameraTrackConstraint(track, { exposureMode: 'manual' });
+  }
+
+  const wbModes = Array.isArray(caps.whiteBalanceMode) ? caps.whiteBalanceMode : [];
+  if (wbModes.includes('manual')) {
+    whiteBalanceLocked = await applyCameraTrackConstraint(track, { whiteBalanceMode: 'manual' });
+  }
+
+  const locked: string[] = [];
+  if (focusLocked) locked.push('AF');
+  if (exposureLocked) locked.push('AE');
+  if (whiteBalanceLocked) locked.push('AWB');
+
+  return {
+    focusLocked,
+    exposureLocked,
+    whiteBalanceLocked,
+    details:
+      locked.length > 0
+        ? `${locked.join('/')} zablokowane`
+        : 'Auto (brak wsparcia blokady w przeglądarce)',
+  };
+}
+
+/**
+ * Restore continuous AF/AE/AWB modes (if supported) before recalibration.
+ */
+export async function unlockCameraSettings(track: MediaStreamTrack): Promise<void> {
+  let caps: ExtendedCapabilities = {};
+  try {
+    if (typeof track.getCapabilities === 'function') {
+      caps = track.getCapabilities() as ExtendedCapabilities;
+    }
+  } catch {
+    return;
+  }
+
+  if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
+    await applyCameraTrackConstraint(track, { focusMode: 'continuous' });
+  }
+  if (Array.isArray(caps.exposureMode) && caps.exposureMode.includes('continuous')) {
+    await applyCameraTrackConstraint(track, { exposureMode: 'continuous' });
+  }
+  if (Array.isArray(caps.whiteBalanceMode) && caps.whiteBalanceMode.includes('continuous')) {
+    await applyCameraTrackConstraint(track, { whiteBalanceMode: 'continuous' });
   }
 }
 

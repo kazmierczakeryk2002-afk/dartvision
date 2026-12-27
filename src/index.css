@@ -1508,4 +1508,56 @@ button {
   }
 }
 
+/* Pro Accuracy v2: wire proximity highlight & 1-tap neighbor fix */
+.dart-slot.ambiguous {
+  border-color: rgba(229, 169, 60, 0.78);
+  background: rgba(229, 169, 60, 0.12);
+}
 
+.dart-slot-warn {
+  font-size: 0.65rem;
+  font-weight: 700;
+  color: #f4c66d;
+  line-height: 1.1;
+}
+
+.wire-suggest-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-top: 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(229, 169, 60, 0.38);
+  background: rgba(229, 169, 60, 0.09);
+  font-size: 0.78rem;
+  color: var(--text-primary);
+}
+
+.wire-suggest-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.wire-chip-btn {
+  padding: 5px 11px;
+  border-radius: var(--radius-full);
+  background: var(--accent-brass);
+  color: #111316;
+  font-size: 0.78rem;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  transition: transform 0.1s ease, opacity 0.12s ease;
+}
+
+.wire-chip-btn:active {
+  transform: scale(0.96);
+}
+
+.telemetry-row {
+  flex-wrap: wrap;
+}

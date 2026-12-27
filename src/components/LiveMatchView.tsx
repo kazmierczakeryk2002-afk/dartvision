@@ -41,9 +41,12 @@ import {
   unlockAudioOnGesture,
 } from '../game/voiceCaller';
 import {
+  type CameraLockStatus,
   applyCameraTrackConstraint,
   attachStreamToVideo,
   createWakeLockController,
+  lockCameraSettings,
+  unlockCameraSettings,
   type CameraSession,
 } from '../utils/camera';
 import { AcousticImpactAssist } from '../vision/acousticAssist';
@@ -58,9 +61,13 @@ import {
 import { DartVisionTracker, type TrackerTelemetry } from '../vision/dartTracker';
 import {
   type BoardCalibration,
+  type HomographyBundle,
+  type SourceRoiRect,
   buildHomographyBundle,
-  warpFrameToCanonicalRGB,
+  computeBoardSourceRoi,
+  offsetHomographyForRoi,
 } from '../vision/homography';
+import { VisionWorkerClient } from '../vision/visionWorkerClient';
 import {
   DEFAULT_DETECTION_CONFIG,
   type DetectionConfig,
@@ -247,9 +254,12 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
   const [cvConfig, setCvConfig] = useState<DetectionConfig>({ ...DEFAULT_DETECTION_CONFIG });
   const [telemetry, setTelemetry] = useState<TrackerTelemetry>(DEFAULT_TELEMETRY);
   const [turnDetections, setTurnDetections] = useState<DartDetection[]>([]);
+  const [correctedSlots, setCorrectedSlots] = useState<Record<number, boolean>>({});
+  const [cameraLockStatus, setCameraLockStatus] = useState<CameraLockStatus | null>(null);
+  const [actualCamRes, setActualCamRes] = useState<string>('');
   const [lastBanner, setLastBanner] = useState<string | null>(null);
 
-  // Simulator state (supports true 3D side-tripod angles & all 6 dart colors/shapes!)
+  // Simulator state (supports true 3D side-tripod angles & all 7 dart colors/shapes!)
   const [simEnv, setSimEnv] = useState<SimulationEnvironment>({ ...DEFAULT_SIM_ENV });
   const [simTripodId, setSimTripodId] = useState<string>(SIM_TRIPOD_PRESETS[0].id);
   const [simDartStyleId, setSimDartStyleId] = useState<string>(DART_STYLE_PRESETS[0].id);
@@ -271,14 +281,24 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
   const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const diagCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const grabCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const warpBufferRef = useRef<Float32Array>(new Float32Array(WARP_SIZE * WARP_SIZE * 3));
   const liveImgDataRef = useRef<ImageData | null>(null);
   const diagImgDataRef = useRef<ImageData | null>(null);
   const trackerRef = useRef<DartVisionTracker | null>(null);
+  const workerClientRef = useRef<VisionWorkerClient | null>(null);
+  const roiCacheRef = useRef<{
+    key: string;
+    fullBundle: HomographyBundle;
+    roi: SourceRoiRect;
+    roiCanonicalToSrc: HomographyBundle['canonicalToSrc'];
+    lowW: number;
+    lowH: number;
+    lowBundle: HomographyBundle;
+  } | null>(null);
   const acousticRef = useRef<AcousticImpactAssist | null>(null);
   const turnDetectionsRef = useRef<DartDetection[]>([]);
   const matchRef = useRef<MatchState>(match);
   const voiceModeRef = useRef<VoiceMode>(voiceMode);
+  const cameraSessionRef = useRef<CameraSession | null>(cameraSession);
 
   useEffect(() => {
     matchRef.current = match;
@@ -291,6 +311,13 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
   useEffect(() => {
     turnDetectionsRef.current = turnDetections;
   }, [turnDetections]);
+
+  useEffect(() => {
+    cameraSessionRef.current = cameraSession;
+    if (cameraSession) {
+      setActualCamRes(`${cameraSession.width}×${cameraSession.height}`);
+    }
+  }, [cameraSession]);
 
   const activePlayer = match.players[match.currentPlayerIndex];
   const currentVisitPts = match.turnBust
@@ -343,16 +370,19 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
 
       if (res.event === 'match_won') {
         trackerRef.current?.syncWithTurnState(res.nextState.currentTurnDarts.length, true, false);
+        workerClientRef.current?.syncTurnState(res.nextState.currentTurnDarts.length, true, false);
         playTone('win');
         speakPolish(`Koniec meczu! Wygrywa ${winnerName}!`, voiceModeRef.current !== 'off');
         setLastBanner(`Mecz wygrany przez ${winnerName}!`);
       } else if (res.event === 'leg_won') {
         trackerRef.current?.syncWithTurnState(res.nextState.currentTurnDarts.length, true, false);
+        workerClientRef.current?.syncTurnState(res.nextState.currentTurnDarts.length, true, false);
         playTone('win');
         speakPolish(`Checkout! Leg dla ${winnerName}!`, voiceModeRef.current !== 'off');
         setLastBanner(`Leg wygrany przez ${winnerName}!`);
       } else if (res.event === 'bust') {
         trackerRef.current?.syncWithTurnState(res.nextState.currentTurnDarts.length, true, false);
+        workerClientRef.current?.syncTurnState(res.nextState.currentTurnDarts.length, true, false);
         playTone('bust');
         speakPolish(
           `Fura! ${nextActive.name}, nadal zostało ${nextActive.remaining}.`,
@@ -362,6 +392,11 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
       } else {
         if (source === 'manual') {
           trackerRef.current?.syncWithTurnState(
+            res.nextState.currentTurnDarts.length,
+            dartsInTurn >= 3,
+            false
+          );
+          workerClientRef.current?.syncTurnState(
             res.nextState.currentTurnDarts.length,
             dartsInTurn >= 3,
             false
@@ -414,6 +449,22 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     [calibration?.ringScale]
   );
 
+  const paintCanonicalLiveRGBA = useCallback(
+    (rgba: Uint8ClampedArray, detections: DartDetection[]) => {
+      const canvas = liveCanvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      if (!liveImgDataRef.current) {
+        liveImgDataRef.current = ctx.createImageData(WARP_SIZE, WARP_SIZE);
+      }
+      liveImgDataRef.current.data.set(rgba);
+      ctx.putImageData(liveImgDataRef.current, 0, 0);
+      drawCanonicalBoardOverlay(ctx, calibration?.ringScale ?? 1.0, detections);
+    },
+    [calibration?.ringScale]
+  );
+
   const paintDiagnosticCanvas = useCallback(
     (diagRGBA: Uint8ClampedArray, detections: DartDetection[]) => {
       const canvas = diagCanvasRef.current;
@@ -433,6 +484,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
   const onMatchChangeRef = useRef(onMatchChange);
   const handleScoredHitRef = useRef(handleScoredHit);
   const paintDiagnosticRef = useRef(paintDiagnosticCanvas);
+  const paintCanonicalLiveRGBARef = useRef(paintCanonicalLiveRGBA);
 
   useEffect(() => {
     onMatchChangeRef.current = onMatchChange;
@@ -446,51 +498,86 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     paintDiagnosticRef.current = paintDiagnosticCanvas;
   }, [paintDiagnosticCanvas]);
 
-  // Initialize DartVisionTracker strictly once per mode mount
   useEffect(() => {
-    const tracker = new DartVisionTracker({
-      onDartDetected: (detection, diagRGBA) => {
-        const nextDets = [...turnDetectionsRef.current, detection];
-        turnDetectionsRef.current = nextDets;
-        setTurnDetections(nextDets);
-        paintDiagnosticRef.current(diagRGBA, nextDets);
-        handleScoredHitRef.current(detection.score, mode === 'camera' ? 'camera' : 'simulator', {
-          confidence: detection.confidence,
-          shadowPixelsRejected: detection.shadowPixelsRejected,
-        });
-      },
-      onPulloutDetected: () => {
-        playTone('pullout');
-        turnDetectionsRef.current = [];
-        setTurnDetections([]);
-        if (matchRef.current.settings.autoNextOnPullout && !matchRef.current.matchWinnerId) {
-          const prev = matchRef.current;
-          if (prev.currentTurnDarts.length > 0 || prev.turnBust || prev.legWinnerId) {
-            const next = prev.legWinnerId ? startNextLeg(prev) : advanceToNextPlayer(prev);
-            matchRef.current = next;
-            onMatchChangeRef.current(() => next);
-            const nextP = next.players[next.currentPlayerIndex];
-            if (nextP) {
-              announceNextPlayerTurn(nextP.name, nextP.remaining, voiceModeRef.current);
-              setLastBanner(`Wyjęto lotki — teraz rzuca ${nextP.name} (${nextP.remaining})`);
-            } else {
-              setLastBanner('Wyjęto lotki — zmiana gracza!');
-            }
+    paintCanonicalLiveRGBARef.current = paintCanonicalLiveRGBA;
+  }, [paintCanonicalLiveRGBA]);
+
+  // Initialize Vision engine strictly once per mode mount (callbacks via refs)
+  useEffect(() => {
+    const handleDart = (detection: DartDetection, diagRGBA: Uint8ClampedArray) => {
+      const nextDets = [...turnDetectionsRef.current, detection];
+      turnDetectionsRef.current = nextDets;
+      setTurnDetections(nextDets);
+      paintDiagnosticRef.current(diagRGBA, nextDets);
+      handleScoredHitRef.current(detection.score, mode === 'camera' ? 'camera' : 'simulator', {
+        confidence: detection.confidence,
+        shadowPixelsRejected: detection.shadowPixelsRejected,
+      });
+    };
+
+    const handlePullout = () => {
+      playTone('pullout');
+      turnDetectionsRef.current = [];
+      setTurnDetections([]);
+      setCorrectedSlots({});
+      if (matchRef.current.settings.autoNextOnPullout && !matchRef.current.matchWinnerId) {
+        const prev = matchRef.current;
+        if (prev.currentTurnDarts.length > 0 || prev.turnBust || prev.legWinnerId) {
+          const next = prev.legWinnerId ? startNextLeg(prev) : advanceToNextPlayer(prev);
+          matchRef.current = next;
+          onMatchChangeRef.current(() => next);
+          const nextP = next.players[next.currentPlayerIndex];
+          if (nextP) {
+            announceNextPlayerTurn(nextP.name, nextP.remaining, voiceModeRef.current);
+            setLastBanner(`Wyjęto lotki — teraz rzuca ${nextP.name} (${nextP.remaining})`);
           } else {
-            setLastBanner('Tarcza czysta — gotowy na rzut.');
+            setLastBanner('Wyjęto lotki — zmiana gracza!');
           }
         } else {
-          setLastBanner('Wykryto wyjęcie lotek — tarcza czysta.');
+          setLastBanner('Tarcza czysta — gotowy na rzut.');
         }
-      },
-      onReferenceCaptured: (metrics, tunedConfig) => {
-        setCvConfig(tunedConfig);
-        playTone('calibrate');
-        setLastBanner(`Skalibrowano warunki: ${metrics.recommendedProfile} (σ=${metrics.noiseSigma.toFixed(1)})`);
-      },
-      onTelemetry: (tel) => {
-        setTelemetry(tel);
-      },
+      } else {
+        setLastBanner('Wykryto wyjęcie lotek — tarcza czysta.');
+      }
+    };
+
+    const handleRefCaptured = (metrics: TrackerTelemetry['lighting'], tunedConfig: DetectionConfig) => {
+      setCvConfig(tunedConfig);
+      playTone('calibrate');
+      setLastBanner(`Skalibrowano warunki: ${metrics.recommendedProfile} (σ=${metrics.noiseSigma.toFixed(1)})`);
+      if (mode === 'camera' && cameraSessionRef.current?.track) {
+        void lockCameraSettings(cameraSessionRef.current.track).then((status) => {
+          setCameraLockStatus(status);
+        });
+      }
+    };
+
+    if (mode === 'camera') {
+      const client = new VisionWorkerClient({
+        onDartDetected: handleDart,
+        onPulloutDetected: handlePullout,
+        onReferenceCaptured: handleRefCaptured,
+        onTelemetry: (tel) => setTelemetry(tel),
+        onPreviewFrame: (previewRGBA) => {
+          paintCanonicalLiveRGBARef.current(previewRGBA, turnDetectionsRef.current);
+        },
+        onDiagnosticRGBA: (diagRGBA) => {
+          paintDiagnosticRef.current(diagRGBA, turnDetectionsRef.current);
+        },
+      });
+      client.configure({ autoPullout: matchRef.current.settings.autoNextOnPullout });
+      workerClientRef.current = client;
+      return () => {
+        client.dispose();
+        workerClientRef.current = null;
+      };
+    }
+
+    const tracker = new DartVisionTracker({
+      onDartDetected: handleDart,
+      onPulloutDetected: handlePullout,
+      onReferenceCaptured: handleRefCaptured,
+      onTelemetry: (tel) => setTelemetry(tel),
     });
 
     tracker.setAutoPullout(matchRef.current.settings.autoNextOnPullout);
@@ -502,17 +589,22 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
 
   useEffect(() => {
     trackerRef.current?.updateConfig(cvConfig);
+    workerClientRef.current?.configure({ config: cvConfig });
   }, [cvConfig]);
 
   useEffect(() => {
-    if (activeTab === 'diagnostic' && trackerRef.current) {
-      paintDiagnosticCanvas(trackerRef.current.getLastDiagnosticRGBA(), turnDetections);
+    if (activeTab === 'diagnostic') {
+      if (trackerRef.current) {
+        paintDiagnosticCanvas(trackerRef.current.getLastDiagnosticRGBA(), turnDetections);
+      } else {
+        workerClientRef.current?.requestDiagnostic();
+      }
     } else if (activeTab === 'live' && mode === 'simulator' && simCurrentRGBRef.current) {
       paintCanonicalLive(simCurrentRGBRef.current, turnDetections);
     }
   }, [activeTab, mode, paintCanonicalLive, paintDiagnosticCanvas, turnDetections]);
 
-  // MODE A: Real Tripod Camera Loop using shared gesture-acquired CameraSession + Wake Lock
+  // MODE A: Dual-Resolution 1080p ROI Camera Loop -> Web Worker (drop-oldest) + Wake Lock
   useEffect(() => {
     if (mode !== 'camera' || !cameraSession) return;
     const wakeLock = createWakeLockController();
@@ -520,57 +612,95 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
 
     let cancelled = false;
     let loopTimer: number | null = null;
+    let frameCounter = 0;
+
+    const getRoiCache = (srcW: number, srcH: number, cal: BoardCalibration) => {
+      const key = `${srcW}x${srcH}:${cal.timestamp}:${cal.ringScale}:${cal.pointsNorm.map((p) => `${p.x.toFixed(4)},${p.y.toFixed(4)}`).join('|')}`;
+      if (roiCacheRef.current && roiCacheRef.current.key === key) {
+        return roiCacheRef.current;
+      }
+      const fullBundle = buildHomographyBundle(cal.pointsNorm, srcW, srcH);
+      if (!fullBundle) return null;
+      const roi = computeBoardSourceRoi(fullBundle.canonicalToSrc, srcW, srcH, 16);
+      const roiCanonicalToSrc = offsetHomographyForRoi(fullBundle.canonicalToSrc, roi.x, roi.y);
+      const lowW = 384;
+      const lowH = Math.max(180, Math.round((srcH / Math.max(1, srcW)) * lowW));
+      const lowBundle = buildHomographyBundle(cal.pointsNorm, lowW, lowH);
+      if (!lowBundle) return null;
+      const entry = { key, fullBundle, roi, roiCanonicalToSrc, lowW, lowH, lowBundle };
+      roiCacheRef.current = entry;
+      workerClientRef.current?.configure({
+        ringScale: cal.ringScale,
+        parallaxDir: fullBundle.parallaxDir,
+        perspectiveSkew: fullBundle.perspectiveSkew,
+      });
+      return entry;
+    };
 
     const start = async () => {
       if (videoRef.current) {
         await attachStreamToVideo(videoRef.current, cameraSession.stream);
       }
       if (cancelled) return;
-      trackerRef.current?.startReferenceCapture(10);
+      workerClientRef.current?.startReferenceCapture(10);
 
-      const grabW = 640;
       const processFrame = () => {
         if (cancelled) return;
         const t0 = performance.now();
         const video = videoRef.current;
-        const tracker = trackerRef.current;
-        if (video && video.readyState >= 2 && tracker && calibration) {
-          const grabH = Math.max(
-            240,
-            Math.round((video.videoHeight / Math.max(1, video.videoWidth)) * grabW)
-          );
-          if (!grabCanvasRef.current) grabCanvasRef.current = document.createElement('canvas');
-          const gCanvas = grabCanvasRef.current;
-          if (gCanvas.width !== grabW || gCanvas.height !== grabH) {
-            gCanvas.width = grabW;
-            gCanvas.height = grabH;
-          }
-          const gCtx = gCanvas.getContext('2d', { willReadFrequently: true });
-          if (gCtx) {
-            gCtx.drawImage(video, 0, 0, grabW, grabH);
-            const imgData = gCtx.getImageData(0, 0, grabW, grabH);
-            const bundle = buildHomographyBundle(calibration.pointsNorm, grabW, grabH);
-            if (bundle) {
-              tracker.setGeometryContext(
-                calibration.ringScale,
-                bundle.parallaxDir,
-                bundle.perspectiveSkew
-              );
-              const warped = warpFrameToCanonicalRGB(
-                imgData.data,
-                grabW,
-                grabH,
-                bundle.canonicalToSrc,
-                warpBufferRef.current
-              );
-              tracker.processCanonicalFrame(warped, t0);
-              paintCanonicalLive(warped, turnDetectionsRef.current);
+        const client = workerClientRef.current;
+        if (video && video.readyState >= 2 && video.videoWidth > 0 && client && calibration) {
+          const vW = video.videoWidth;
+          const vH = video.videoHeight;
+          const cache = getRoiCache(vW, vH, calibration);
+          if (cache) {
+            setActualCamRes((prev) => (prev === `${vW}×${vH}` ? prev : `${vW}×${vH}`));
+            const useHighRes = client.wantsHighRes();
+            if (!grabCanvasRef.current) grabCanvasRef.current = document.createElement('canvas');
+            const gCanvas = grabCanvasRef.current;
+            const targetW = useHighRes ? cache.roi.width : cache.lowW;
+            const targetH = useHighRes ? cache.roi.height : cache.lowH;
+            if (gCanvas.width !== targetW || gCanvas.height !== targetH) {
+              gCanvas.width = targetW;
+              gCanvas.height = targetH;
+            }
+            const gCtx = gCanvas.getContext('2d', { willReadFrequently: true });
+            if (gCtx) {
+              if (useHighRes) {
+                gCtx.drawImage(
+                  video,
+                  cache.roi.x,
+                  cache.roi.y,
+                  cache.roi.width,
+                  cache.roi.height,
+                  0,
+                  0,
+                  cache.roi.width,
+                  cache.roi.height
+                );
+              } else {
+                gCtx.drawImage(video, 0, 0, cache.lowW, cache.lowH);
+              }
+              const imgData = gCtx.getImageData(0, 0, targetW, targetH);
+              const wantPreview = frameCounter % 2 === 0 || useHighRes;
+              frameCounter++;
+              client.submitFrame({
+                rgbaBuffer: imgData.data.buffer,
+                srcW: targetW,
+                srcH: targetH,
+                roiCanonicalToSrc: useHighRes
+                  ? cache.roiCanonicalToSrc
+                  : cache.lowBundle.canonicalToSrc,
+                nowMs: t0,
+                isHighRes: useHighRes,
+                wantPreview,
+              });
             }
           }
         }
-        // Adaptive ~30fps pacing (33ms target) so fast throwing tempos settle in ~0.3s
+        // Adaptive ~30fps capture pacing (worker uses drop-oldest policy)
         const elapsed = performance.now() - t0;
-        loopTimer = window.setTimeout(processFrame, Math.max(14, 33 - elapsed));
+        loopTimer = window.setTimeout(processFrame, Math.max(16, 33 - elapsed));
       };
 
       loopTimer = window.setTimeout(processFrame, 80);
@@ -583,7 +713,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
       if (loopTimer !== null) clearTimeout(loopTimer);
       wakeLock.release();
     };
-  }, [mode, cameraSession, calibration, paintCanonicalLive]);
+  }, [mode, cameraSession, calibration]);
 
   // MODE B: Physically Realistic 3D Side-Tripod CV Simulator Initialization
   const rebuildSimulatorBoard = useCallback(
@@ -705,10 +835,16 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     unlockAudioOnGesture();
     turnDetectionsRef.current = [];
     setTurnDetections([]);
+    setCorrectedSlots({});
     if (mode === 'simulator') {
       rebuildSimulatorBoard(simEnv, simTripod);
     } else {
-      trackerRef.current?.startReferenceCapture(12);
+      if (cameraSessionRef.current?.track) {
+        void unlockCameraSettings(cameraSessionRef.current.track).then(() => {
+          setCameraLockStatus(null);
+        });
+      }
+      workerClientRef.current?.startReferenceCapture(12);
       setLastBanner('Kalibrowanie pod bieżące światło i cienie (nie rzucaj przez 1 s)...');
     }
   };
@@ -719,16 +855,19 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
       acousticRef.current = null;
       setAcousticOn(false);
       trackerRef.current?.setAcousticArmed(false);
+      workerClientRef.current?.configure({ acousticArmed: false });
       return;
     }
     const assist = new AcousticImpactAssist(() => {
       trackerRef.current?.notifyAcousticImpact();
+      workerClientRef.current?.notifyAcousticImpact();
     });
     const ok = await assist.start();
     if (ok) {
       acousticRef.current = assist;
       setAcousticOn(true);
       trackerRef.current?.setAcousticArmed(true);
+      workerClientRef.current?.configure({ acousticArmed: true });
       setLastBanner('Asysta mikrofonu aktywna — nasłuch uderzenia lotki w sizal.');
     } else {
       setLastBanner('Brak dostępu do mikrofonu — detekcja wizyjna działa niezależnie.');
@@ -770,6 +909,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     setEditingSlot(null);
     turnDetectionsRef.current = [];
     setTurnDetections([]);
+    setCorrectedSlots({});
     if (mode === 'simulator' && simBaseBoardRef.current) {
       simDartsRef.current = [];
       simCurrentRGBRef.current = new Float32Array(simBaseBoardRef.current);
@@ -777,6 +917,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
       paintCanonicalLive(simCurrentRGBRef.current, []);
     } else {
       trackerRef.current?.resetForNextTurn(false);
+      workerClientRef.current?.resetTurn(false);
     }
     const prev = matchRef.current;
     const next = prev.legWinnerId ? startNextLeg(prev) : advanceToNextPlayer(prev);
@@ -799,7 +940,20 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
       turnDetectionsRef.current = trimmed;
       setTurnDetections(trimmed);
     }
+    setCorrectedSlots((prev) => {
+      const cleaned: Record<number, boolean> = {};
+      for (const k of Object.keys(prev)) {
+        const idx = Number(k);
+        if (idx < next.currentTurnDarts.length) cleaned[idx] = prev[idx];
+      }
+      return cleaned;
+    });
     trackerRef.current?.syncWithTurnState(
+      next.currentTurnDarts.length,
+      next.turnBust || Boolean(next.legWinnerId),
+      mode === 'camera'
+    );
+    workerClientRef.current?.syncTurnState(
       next.currentTurnDarts.length,
       next.turnBust || Boolean(next.legWinnerId),
       mode === 'camera'
@@ -807,13 +961,18 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     setLastBanner('Cofnięto ostatni rzut — gotowy do dalszej gry.');
   };
 
+  const applyCorrectionToSlot = (slotIdx: number, score: DartScoreResult) => {
+    const next = replaceCurrentTurnDart(matchRef.current, slotIdx, score);
+    matchRef.current = next;
+    onMatchChange(() => next);
+    setCorrectedSlots((prev) => ({ ...prev, [slotIdx]: true }));
+    setLastBanner(`Poprawiono lotkę #${slotIdx + 1} na ${score.label}`);
+  };
+
   const handlePickManualScore = (score: DartScoreResult) => {
     unlockAudioOnGesture();
     if (editingSlot !== null) {
-      const next = replaceCurrentTurnDart(matchRef.current, editingSlot, score);
-      matchRef.current = next;
-      onMatchChange(() => next);
-      setLastBanner(`Poprawiono lotkę #${editingSlot + 1} na ${score.label}`);
+      applyCorrectionToSlot(editingSlot, score);
       setEditingSlot(null);
       return;
     }
@@ -927,7 +1086,14 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
           <div className="dart-slots">
             {[0, 1, 2].map((idx) => {
               const dart = match.currentTurnDarts[idx];
+              const det = turnDetections[idx];
               const isEditing = editingSlot === idx;
+              const isAmbiguous = Boolean(
+                dart &&
+                  det &&
+                  !correctedSlots[idx] &&
+                  (det.wireDistanceMm < 2.5 || det.confidence < 0.72)
+              );
               return (
                 <button
                   key={idx}
@@ -935,7 +1101,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
                   id={`dart-slot-${idx + 1}`}
                   className={`dart-slot ${dart ? 'filled' : ''} ${
                     isEditing ? 'editing' : ''
-                  } ${match.turnBust && dart ? 'bust' : ''}`}
+                  } ${isAmbiguous ? 'ambiguous' : ''} ${match.turnBust && dart ? 'bust' : ''}`}
                   disabled={!dart}
                   onClick={() => {
                     if (!dart) return;
@@ -962,10 +1128,69 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
                         }`
                       : 'Czeka'}
                   </span>
+                  {isAmbiguous && det && (
+                    <span className="dart-slot-warn tabular">
+                      {det.wireDistanceMm < 2.5
+                        ? `Drut ${det.wireDistanceMm.toFixed(1)}mm`
+                        : `Pewn. ${Math.round(det.confidence * 100)}%`}
+                    </span>
+                  )}
                 </button>
               );
             })}
           </div>
+
+          {/* One-tap quick correction bar for close-to-wire / low-confidence darts */}
+          {(() => {
+            let targetIdx = -1;
+            for (let i = match.currentTurnDarts.length - 1; i >= 0; i--) {
+              const det = turnDetections[i];
+              if (
+                det &&
+                !correctedSlots[i] &&
+                det.neighborCandidates.length > 0 &&
+                (det.wireDistanceMm < 2.5 || det.confidence < 0.72)
+              ) {
+                targetIdx = i;
+                break;
+              }
+            }
+            if (targetIdx < 0) return null;
+            const det = turnDetections[targetIdx];
+            const cands = det.neighborCandidates.slice(0, 2);
+            return (
+              <div className="wire-suggest-bar" id="wire-suggest-bar">
+                <span>
+                  Lotka #{targetIdx + 1}{' '}
+                  {det.wireDistanceMm < 2.5
+                    ? `blisko drutu (${det.wireDistanceMm.toFixed(1)} mm)`
+                    : `niska pewność (${Math.round(det.confidence * 100)}%)`}
+                  {' '}— popraw:
+                </span>
+                <div className="wire-suggest-actions">
+                  {cands.map((cand) => (
+                    <button
+                      key={cand.label}
+                      type="button"
+                      className="wire-chip-btn"
+                      onClick={() => applyCorrectionToSlot(targetIdx, cand)}
+                    >
+                      {cand.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="btn-ghost btn-sm"
+                    style={{ padding: '4px 6px', fontSize: '0.72rem' }}
+                    onClick={() => setCorrectedSlots((prev) => ({ ...prev, [targetIdx]: true }))}
+                    aria-label="Zostaw wynik"
+                  >
+                    OK
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           {match.turnBust && (
             <div className="bust-banner">
@@ -1274,6 +1499,16 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
               <span className="telemetry-chip">
                 Światło: <strong>{telemetry.lighting.statusLabel}</strong>
               </span>
+              {mode === 'camera' && actualCamRes && (
+                <span className="telemetry-chip">
+                  Kamera: <strong>{actualCamRes}</strong>
+                </span>
+              )}
+              {mode === 'camera' && cameraLockStatus && (
+                <span className="telemetry-chip">
+                  Blokada: <strong>{cameraLockStatus.details}</strong>
+                </span>
+              )}
               <span className="telemetry-chip shadow">
                 Odrzucony cień: <strong>{telemetry.lastShadowPixelsRejected} px</strong>
               </span>
@@ -1285,6 +1520,11 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
               {telemetry.lastConfidence > 0 && (
                 <span className="telemetry-chip">
                   Pewność: <strong>{Math.round(telemetry.lastConfidence * 100)}%</strong>
+                </span>
+              )}
+              {typeof telemetry.lastWireDistanceMm === 'number' && (
+                <span className="telemetry-chip">
+                  Do drutu: <strong>{telemetry.lastWireDistanceMm.toFixed(1)} mm</strong>
                 </span>
               )}
             </div>

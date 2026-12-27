@@ -3,6 +3,7 @@
 
 export const WARP_SIZE = 440;
 export const WARP_CENTER = WARP_SIZE / 2; // 220
+export const ML_WARP_SIZE = 640;
 
 export const BOARD_MM = {
   INNER_BULL_R: 6.35,
@@ -274,5 +275,130 @@ export function createManualScore(
     angleDeg,
     boardX: pt.x,
     boardY: pt.y,
+  };
+}
+
+export type WireBoundaryType =
+  | 'inner_bull'
+  | 'outer_bull'
+  | 'treble_inner'
+  | 'treble_outer'
+  | 'double_inner'
+  | 'double_outer'
+  | 'radial';
+
+export interface WireProximityResult {
+  wireDistanceMm: number;
+  nearestWire: WireBoundaryType;
+  neighborCandidates: DartScoreResult[];
+}
+
+/**
+ * Compute exact Euclidean distance from a canonical board coordinate to the nearest
+ * tournament circular or radial wire, plus the 2 most likely adjacent scoring fields
+ * for one-tap correction on close/ambiguous darts.
+ */
+export function computeWireProximity(
+  boardX: number,
+  boardY: number,
+  ringScale = 1.0
+): WireProximityResult {
+  const safeScale = ringScale > 0.05 ? ringScale : 1.0;
+  const px = (boardX - WARP_CENTER) / safeScale;
+  const py = (boardY - WARP_CENTER) / safeScale;
+  const r = Math.hypot(px, py);
+
+  let angleDeg = (Math.atan2(py, px) * 180) / Math.PI + 90;
+  if (angleDeg < 0) angleDeg += 360;
+  if (angleDeg >= 360) angleDeg -= 360;
+
+  const primary = scoreFromCanonicalPoint(boardX, boardY, safeScale);
+
+  const circularWires: readonly { id: WireBoundaryType; radius: number }[] = [
+    { id: 'inner_bull', radius: BOARD_MM.INNER_BULL_R },
+    { id: 'outer_bull', radius: BOARD_MM.OUTER_BULL_R },
+    { id: 'treble_inner', radius: BOARD_MM.TREBLE_INNER_R },
+    { id: 'treble_outer', radius: BOARD_MM.TREBLE_OUTER_R },
+    { id: 'double_inner', radius: BOARD_MM.DOUBLE_INNER_R },
+    { id: 'double_outer', radius: BOARD_MM.DOUBLE_OUTER_R },
+  ];
+
+  let wireDistanceMm = Infinity;
+  let nearestWire: WireBoundaryType = 'double_outer';
+
+  const rankedCandidates: { dist: number; score: DartScoreResult }[] = [];
+
+  for (const w of circularWires) {
+    const dist = Math.abs(r - w.radius);
+    if (dist < wireDistanceMm) {
+      wireDistanceMm = dist;
+      nearestWire = w.id;
+    }
+
+    // Nudge across the circular wire to get the adjacent ring's score
+    const targetR = r <= w.radius ? w.radius + 1.5 : Math.max(0.5, w.radius - 1.5);
+    const nudgePt = polarToCanonical(angleDeg, targetR * safeScale);
+    const cand = scoreFromCanonicalPoint(nudgePt.x, nudgePt.y, safeScale);
+    if (cand.label !== primary.label) {
+      rankedCandidates.push({ dist, score: cand });
+    }
+  }
+
+  // Exact distance to nearest of the 20 radial wire segments (OUTER_BULL_R .. DOUBLE_OUTER_R)
+  // Wires lie at angles k*18 - 9 degrees clockwise from 12 o'clock.
+  let bestRadialDist = Infinity;
+  let bestWireAngleDeg = -9;
+
+  for (let k = 0; k < 20; k++) {
+    const wireAngleDeg = k * 18 - 9;
+    let deltaDeg = angleDeg - wireAngleDeg;
+    while (deltaDeg > 180) deltaDeg -= 360;
+    while (deltaDeg < -180) deltaDeg += 360;
+    if (Math.abs(deltaDeg) > 45) continue;
+
+    const deltaRad = (deltaDeg * Math.PI) / 180;
+    const tRaw = r * Math.cos(deltaRad);
+    const t = Math.max(BOARD_MM.OUTER_BULL_R, Math.min(BOARD_MM.DOUBLE_OUTER_R, tRaw));
+    const wireRad = ((wireAngleDeg - 90) * Math.PI) / 180;
+    const wx = Math.cos(wireRad) * t;
+    const wy = Math.sin(wireRad) * t;
+    const d = Math.hypot(px - wx, py - wy);
+    if (d < bestRadialDist) {
+      bestRadialDist = d;
+      bestWireAngleDeg = wireAngleDeg;
+    }
+  }
+
+  if (bestRadialDist < wireDistanceMm) {
+    wireDistanceMm = bestRadialDist;
+    nearestWire = 'radial';
+  }
+
+  // Add adjacent sector candidates across the nearest radial wire (when outside outer bull)
+  if (Number.isFinite(bestRadialDist) && r >= BOARD_MM.OUTER_BULL_R - 3) {
+    const clampR = Math.max(BOARD_MM.OUTER_BULL_R + 2, Math.min(BOARD_MM.DOUBLE_OUTER_R - 1, r));
+    for (const side of [-2.2, 2.2]) {
+      const nudgePt = polarToCanonical(bestWireAngleDeg + side, clampR * safeScale);
+      const cand = scoreFromCanonicalPoint(nudgePt.x, nudgePt.y, safeScale);
+      if (cand.label !== primary.label) {
+        rankedCandidates.push({ dist: bestRadialDist, score: cand });
+      }
+    }
+  }
+
+  rankedCandidates.sort((a, b) => a.dist - b.dist);
+  const seen = new Set<string>([primary.label]);
+  const neighborCandidates: DartScoreResult[] = [];
+  for (const item of rankedCandidates) {
+    if (seen.has(item.score.label)) continue;
+    seen.add(item.score.label);
+    neighborCandidates.push(item.score);
+    if (neighborCandidates.length >= 2) break;
+  }
+
+  return {
+    wireDistanceMm,
+    nearestWire,
+    neighborCandidates,
   };
 }

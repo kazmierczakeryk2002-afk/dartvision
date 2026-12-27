@@ -4,6 +4,7 @@ import {
   type Point2D,
   WARP_CENTER,
   WARP_SIZE,
+  computeWireProximity,
   scoreFromCanonicalPoint,
 } from './boardGeometry';
 import type { ForegroundAnalysis } from './shadowInvariant';
@@ -19,6 +20,14 @@ export interface DartDetection {
   score: DartScoreResult;
   /** Which cue dominated tip-vs-flight disambiguation (useful for diagnostics) */
   tipDisambiguation: 'taper' | 'parallax' | 'boundary' | 'combined';
+  /** Distance (mm) to the nearest radial or circular wire */
+  wireDistanceMm: number;
+  /** Top 2 neighboring fields for one-tap correction on close/ambiguous darts */
+  neighborCandidates: DartScoreResult[];
+  /** Number of settled frames agreeing on this detection (multi-frame consensus) */
+  frameVotes?: number;
+  /** Backend that produced this detection */
+  backend?: 'heuristic' | 'onnx' | 'hybrid';
 }
 
 interface ComponentStats {
@@ -923,6 +932,8 @@ function analyzeSingleDartCluster(
     if (overallConfidence < 0.64 || dart.pixels.length < 85 || strongCorePx < 45) return null;
   }
 
+  const prox = computeWireProximity(tipX, tipY, ringScale);
+
   return {
     tip: { x: tipX, y: tipY },
     flight: { x: flightX, y: flightY },
@@ -933,6 +944,9 @@ function analyzeSingleDartCluster(
     shadowPixelsRejected,
     score,
     tipDisambiguation: dominantCue,
+    wireDistanceMm: prox.wireDistanceMm,
+    neighborCandidates: prox.neighborCandidates,
+    backend: 'heuristic',
   };
 }
 

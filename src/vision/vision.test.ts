@@ -4,7 +4,10 @@ import { describe, expect, it } from 'vitest';
 import { autoDetectDartboard } from './autoDetectBoard';
 import {
   CALIBRATION_ANCHORS,
+  ML_WARP_SIZE,
   WARP_CENTER,
+  WARP_SIZE,
+  computeWireProximity,
   polarToCanonical,
   scoreFromCanonicalPoint,
 } from './boardGeometry';
@@ -12,8 +15,12 @@ import { DartVisionTracker } from './dartTracker';
 import {
   applyHomography,
   buildHomographyBundle,
+  computeBoardSourceRoi,
+  offsetHomographyForRoi,
   warpFrameToCanonicalRGB,
+  warpFrameToSizeRGB,
 } from './homography';
+import { MultiFrameVoter } from './multiFrameVoter';
 import {
   DEFAULT_DETECTION_CONFIG,
   FrameStacker,
@@ -26,7 +33,7 @@ import {
   makeSimulatedDart,
   renderSimulatedDartsOnBoard,
 } from './simulator';
-import { locateDartTip } from './tipLocator';
+import { type DartDetection, locateDartTip } from './tipLocator';
 
 const REAL_BOARD_PHOTO =
   '/home/antigravity/upload/66d019b8-b747-47c1-aef9-d79d0a6d4220/image.jpg';
@@ -582,3 +589,151 @@ describe('Multi-system shadow-invariant & low-light dart detection', () => {
     }
   });
 });
+
+describe('Pro Accuracy v2 — Stage 1 (High-Res ROI, MultiFrameVoter, Wire Proximity)', () => {
+  it('extracts a 1920x1080 board ROI with zero homography coordinate drift and scales cleanly to 640x640', () => {
+    const srcW = 1920;
+    const srcH = 1080;
+    const tiltedNorm = [
+      { x: 0.45, y: 0.14 },
+      { x: 0.78, y: 0.45 },
+      { x: 0.54, y: 0.86 },
+      { x: 0.22, y: 0.54 },
+    ] as const;
+
+    const bundle = buildHomographyBundle(tiltedNorm, srcW, srcH);
+    expect(bundle).not.toBeNull();
+    if (!bundle) return;
+
+    const roi = computeBoardSourceRoi(bundle.canonicalToSrc, srcW, srcH, 16);
+    expect(roi.width).toBeLessThan(srcW);
+    expect(roi.height).toBeLessThanOrEqual(srcH);
+
+    const roiH = offsetHomographyForRoi(bundle.canonicalToSrc, roi.x, roi.y);
+
+    // Every anchor + center must map identically (within < 0.001 px) after ROI offset
+    const testCanonPts = [
+      ...CALIBRATION_ANCHORS.map((a) => a.canonical),
+      { x: WARP_CENTER, y: WARP_CENTER },
+      polarToCanonical(0, 103),
+    ];
+    for (const cPt of testCanonPts) {
+      const fullSrc = applyHomography(bundle.canonicalToSrc, cPt);
+      const roiSrc = applyHomography(roiH, cPt);
+      expect(Math.hypot(roiSrc.x + roi.x - fullSrc.x, roiSrc.y + roi.y - fullSrc.y)).toBeLessThan(1e-3);
+    }
+
+    // Build a synthetic 1920x1080 gradient RGBA frame and verify ROI warp matches full warp identically
+    const fullRGBA = new Uint8ClampedArray(srcW * srcH * 4);
+    for (let y = roi.y; y < roi.y + roi.height; y++) {
+      for (let x = roi.x; x < roi.x + roi.width; x++) {
+        const idx = (y * srcW + x) * 4;
+        fullRGBA[idx] = (x * 255) / srcW;
+        fullRGBA[idx + 1] = (y * 255) / srcH;
+        fullRGBA[idx + 2] = ((x + y) * 127) / (srcW + srcH);
+        fullRGBA[idx + 3] = 255;
+      }
+    }
+    const roiRGBA = new Uint8ClampedArray(roi.width * roi.height * 4);
+    for (let ry = 0; ry < roi.height; ry++) {
+      const srcOff = ((roi.y + ry) * srcW + roi.x) * 4;
+      const dstOff = ry * roi.width * 4;
+      roiRGBA.set(fullRGBA.subarray(srcOff, srcOff + roi.width * 4), dstOff);
+    }
+
+    const fullWarp = warpFrameToCanonicalRGB(fullRGBA, srcW, srcH, bundle.canonicalToSrc);
+    const roiWarp = warpFrameToCanonicalRGB(roiRGBA, roi.width, roi.height, roiH);
+    let maxDiff = 0;
+    for (let i = 0; i < fullWarp.length; i++) {
+      const d = Math.abs(fullWarp[i] - roiWarp[i]);
+      if (d > maxDiff) maxDiff = d;
+    }
+    expect(maxDiff).toBeLessThan(0.01);
+
+    // 640x640 ML warp preserves center coordinates proportionally
+    const warp640 = warpFrameToSizeRGB(roiRGBA, roi.width, roi.height, roiH, ML_WARP_SIZE);
+    expect(warp640.length).toBe(ML_WARP_SIZE * ML_WARP_SIZE * 3);
+    const c440Idx = (WARP_CENTER * WARP_SIZE + WARP_CENTER) * 3;
+    const c640 = Math.round(ML_WARP_SIZE / 2);
+    const c640Idx = (c640 * ML_WARP_SIZE + c640) * 3;
+    expect(Math.abs(warp640[c640Idx] - roiWarp[c440Idx])).toBeLessThan(1.0);
+    expect(Math.abs(warp640[c640Idx + 1] - roiWarp[c440Idx + 1])).toBeLessThan(1.0);
+  });
+
+  it('computes multi-frame median consensus while rejecting vibration/shadow outliers', () => {
+    const makeDet = (x: number, y: number, conf = 0.85): DartDetection => {
+      const score = scoreFromCanonicalPoint(x, y, 1.0);
+      const prox = computeWireProximity(x, y, 1.0);
+      return {
+        tip: { x, y },
+        flight: { x: x + 40, y: y - 10 },
+        axisAngleRad: Math.atan2(10, -40),
+        dartLengthMm: Math.hypot(40, 10),
+        confidence: conf,
+        areaPx: 420,
+        shadowPixelsRejected: 120,
+        score,
+        tipDisambiguation: 'combined',
+        wireDistanceMm: prox.wireDistanceMm,
+        neighborCandidates: prox.neighborCandidates,
+        backend: 'heuristic',
+      };
+    };
+
+    const t20 = polarToCanonical(0, 103);
+    const d16 = polarToCanonical(234, 166);
+    const voter = new MultiFrameVoter();
+
+    // 4 tight samples around T20 + 1 huge 11mm outlier spike
+    voter.addFrameDetections([makeDet(t20.x + 0.4, t20.y - 0.3), makeDet(d16.x + 0.2, d16.y + 0.1)]);
+    voter.addFrameDetections([makeDet(t20.x - 0.5, t20.y + 0.4), makeDet(d16.x - 0.3, d16.y - 0.2)]);
+    voter.addFrameDetections([makeDet(t20.x + 9.5, t20.y - 6.0, 0.58), makeDet(d16.x + 0.1, d16.y + 0.3)]);
+    voter.addFrameDetections([makeDet(t20.x + 0.2, t20.y + 0.2), makeDet(d16.x - 0.2, d16.y + 0.2)]);
+    voter.addFrameDetections([makeDet(t20.x - 0.1, t20.y - 0.2)]);
+
+    const results = voter.finalize({ ringScale: 1.0 });
+    expect(results.length).toBe(2);
+
+    const t20Res = results.find((d) => d.score.label === 'T20');
+    const d16Res = results.find((d) => d.score.label === 'D16');
+    expect(t20Res).toBeDefined();
+    expect(d16Res).toBeDefined();
+    if (t20Res) {
+      expect(Math.hypot(t20Res.tip.x - t20.x, t20Res.tip.y - t20.y)).toBeLessThan(0.8);
+      expect(t20Res.frameVotes).toBe(4);
+    }
+    if (d16Res) {
+      expect(Math.hypot(d16Res.tip.x - d16.x, d16Res.tip.y - d16.y)).toBeLessThan(0.8);
+      expect(d16Res.frameVotes).toBe(4);
+    }
+  });
+
+  it('computes accurate wireDistanceMm and top-2 neighbor candidates on key wire boundaries', () => {
+    // 1. T20 / S20 outer treble circular wire (r = 107.0 mm)
+    const t20Outer = polarToCanonical(0, 106.5);
+    const p1 = computeWireProximity(t20Outer.x, t20Outer.y);
+    expect(p1.wireDistanceMm).toBeCloseTo(0.5, 1);
+    expect(p1.nearestWire).toBe('treble_outer');
+    expect(p1.neighborCandidates.map((c) => c.label)).toContain('20');
+
+    // 2. T20 / T5 radial wire (angle = -9° = 351°)
+    const t20NearT5 = polarToCanonical(351.8, 103);
+    const p2 = computeWireProximity(t20NearT5.x, t20NearT5.y);
+    expect(p2.wireDistanceMm).toBeLessThan(2.0);
+    expect(p2.nearestWire).toBe('radial');
+    expect(p2.neighborCandidates.map((c) => c.label)).toContain('T5');
+
+    // 3. Inner BULL / Outer Bull (25) circular wire (r = 6.35 mm)
+    const bullEdge = polarToCanonical(45, 5.9);
+    const p3 = computeWireProximity(bullEdge.x, bullEdge.y);
+    expect(p3.wireDistanceMm).toBeCloseTo(0.45, 1);
+    expect(p3.nearestWire).toBe('inner_bull');
+    expect(p3.neighborCandidates[0]?.label).toBe('25');
+
+    // 4. Center of Single 20 outer bed (far from all wires)
+    const s20Center = polarToCanonical(0, 134.5);
+    const p4 = computeWireProximity(s20Center.x, s20Center.y);
+    expect(p4.wireDistanceMm).toBeGreaterThan(15);
+  });
+});
+

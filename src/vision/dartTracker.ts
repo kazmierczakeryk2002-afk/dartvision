@@ -1,4 +1,5 @@
 import { type Point2D, WARP_SIZE } from './boardGeometry';
+import { computeMedianConsensus } from './multiFrameVoter';
 import {
   DEFAULT_DETECTION_CONFIG,
   type DetectionConfig,
@@ -28,6 +29,8 @@ export interface TrackerTelemetry {
   lighting: RoomLightingMetrics;
   lastShadowPixelsRejected: number;
   lastConfidence: number;
+  lastWireDistanceMm?: number;
+  wantsHighRes?: boolean;
   acousticArmed: boolean;
   lastAcousticSpikeMs: number;
   perspectiveSkew: number;
@@ -38,6 +41,13 @@ export interface TrackerCallbacks {
   onPulloutDetected: () => void;
   onReferenceCaptured: (metrics: RoomLightingMetrics, tunedConfig: DetectionConfig) => void;
   onTelemetry?: (telemetry: TrackerTelemetry) => void;
+}
+
+export interface BeforeAfterSnapshot {
+  beforeRGB: Float32Array;
+  afterRGB: Float32Array;
+  parallaxDir: Point2D | null;
+  perspectiveSkew: number;
 }
 
 const N_PIXELS = WARP_SIZE * WARP_SIZE;
@@ -52,6 +62,9 @@ export class DartVisionTracker {
   private emptyBoardRef: Float32Array | null = null;
   private currentStepRef: Float32Array | null = null;
   private prevLiveFrame: Float32Array | null = null;
+  private settleFrames: Float32Array[] = [];
+  private lastBeforeRef: Float32Array | null = null;
+  private lastSettledRGB: Float32Array | null = null;
 
   private stacker = new FrameStacker();
   private calmFramesCount = 0;
@@ -76,6 +89,7 @@ export class DartVisionTracker {
 
   private lastShadowPixelsRejected = 0;
   private lastConfidence = 0;
+  private lastWireDistanceMm: number | undefined = undefined;
   private lastAnalysis: ForegroundAnalysis | null = null;
   private lastDiagnosticRGBA = new Uint8ClampedArray(N_PIXELS * 4);
 
@@ -234,6 +248,24 @@ export class DartVisionTracker {
     return this.lighting;
   }
 
+  wantsHighResFrame(): boolean {
+    return (
+      this.state === 'CALIBRATING_REF' ||
+      this.state === 'STABILIZING' ||
+      (this.state === 'WAIT_PULLOUT' && this.waitPulloutCalmTicks >= 16)
+    );
+  }
+
+  getLastBeforeAfter(): BeforeAfterSnapshot | null {
+    if (!this.lastBeforeRef || !this.lastSettledRGB) return null;
+    return {
+      beforeRGB: this.lastBeforeRef,
+      afterRGB: this.lastSettledRGB,
+      parallaxDir: this.parallaxDir,
+      perspectiveSkew: this.perspectiveSkew,
+    };
+  }
+
   /**
    * Process one canonical 440x440 RGB frame from the live camera or simulator.
    */
@@ -286,6 +318,7 @@ export class DartVisionTracker {
         this.calmFramesCount = 0;
         this.waitPulloutCalmTicks = 0;
         this.stacker.reset();
+        this.settleFrames = [];
       } else {
         // Periodic empty-board verification while waiting for pullout:
         // guarantees we NEVER remain stuck on "Wyjmij lotki" even if pullout motion was slow or missed!
@@ -325,6 +358,7 @@ export class DartVisionTracker {
         if (this.motionFramesCount > 18 && motion.changedFraction < 0.14) {
           this.state = 'STABILIZING';
           this.stacker.reset();
+          this.settleFrames = [new Float32Array(currRGB)];
           this.stacker.addFrame(currRGB);
         }
       } else if (motion.meanAbsDiff <= calmThresh) {
@@ -333,6 +367,7 @@ export class DartVisionTracker {
         if (this.calmFramesCount >= 2) {
           this.state = 'STABILIZING';
           this.stacker.reset();
+          this.settleFrames = [new Float32Array(currRGB)];
           this.stacker.addFrame(currRGB);
         }
       }
@@ -344,13 +379,20 @@ export class DartVisionTracker {
         this.motionFramesCount = 1;
         this.calmFramesCount = 0;
         this.stacker.reset();
+        this.settleFrames = [];
       } else {
         this.stacker.addFrame(currRGB);
+        this.settleFrames.push(new Float32Array(currRGB));
+        if (this.settleFrames.length > 5) {
+          this.settleFrames.shift();
+        }
         const targetStack = this.config.stackedFrames ?? (this.lighting.isLowLight ? 5 : 3);
         if (this.stacker.frameCount >= targetStack) {
           const { rgb: settledRGB } = this.stacker.finalize();
+          const framesCopy = this.settleFrames;
+          this.settleFrames = [];
           this.config.stackedFrames = targetStack;
-          this.evaluateSettledFrame(settledRGB, nowMs);
+          this.evaluateMultiFrameSettled(framesCopy, settledRGB, nowMs);
         }
       }
     }
@@ -405,6 +447,7 @@ export class DartVisionTracker {
       this.state = 'IDLE_READY';
       this.lastAnalysis = vsEmpty;
       this.lastShadowPixelsRejected = vsEmpty.shadowPixelsRejected;
+      this.lastWireDistanceMm = undefined;
       renderDiagnosticOverlay(settledRGB, vsEmpty, this.lastDiagnosticRGBA);
       this.emitTelemetry(0, nowMs);
       this.callbacks.onPulloutDetected();
@@ -412,6 +455,96 @@ export class DartVisionTracker {
     }
 
     return false;
+  }
+
+  /**
+   * Evaluate a settled throw using multi-frame median consensus across 3-5 individual frames
+   * (plus the stacked frame) with MAD outlier rejection.
+   */
+  evaluateMultiFrameSettled(
+    frames: readonly Float32Array[],
+    settledRGB: Float32Array,
+    nowMs = performance.now(),
+    externalDetections?: readonly DartDetection[] | null
+  ): DartDetection | null {
+    if (!this.emptyBoardRef || !this.currentStepRef) return null;
+
+    if (frames.length < 3 && !externalDetections) {
+      return this.evaluateSettledFrame(settledRGB, nowMs);
+    }
+
+    if ((this.dartCountOnBoard > 0 || this.turnLockedComplete) && this.autoPulloutEnabled) {
+      if (this.checkPulloutOnly(settledRGB, nowMs)) {
+        return null;
+      }
+    }
+
+    if (this.turnLockedComplete || this.dartCountOnBoard >= 3) {
+      this.state = 'WAIT_PULLOUT';
+      this.waitPulloutCalmTicks = 0;
+      this.emitTelemetry(0, nowMs);
+      return null;
+    }
+
+    if (nowMs - this.lastDartTimestamp < 150) {
+      this.state = this.dartCountOnBoard >= 3 ? 'WAIT_PULLOUT' : 'IDLE_READY';
+      this.emitTelemetry(0, nowMs);
+      return null;
+    }
+
+    const analysis = analyzeDartDifference(settledRGB, this.currentStepRef, this.config);
+    this.lastAnalysis = analysis;
+    this.lastShadowPixelsRejected = analysis.shadowPixelsRejected;
+    renderDiagnosticOverlay(settledRGB, analysis, this.lastDiagnosticRGBA);
+
+    const recentAcoustic = this.acousticArmed && nowMs - this.lastAcousticImpactAt < 1800;
+    const confThresh = recentAcoustic ? 0.34 : 0.38;
+    const slotsLeft = Math.max(1, 3 - this.dartCountOnBoard);
+
+    let detections: DartDetection[];
+
+    if (externalDetections && externalDetections.length > 0) {
+      detections = [...externalDetections].slice(0, slotsLeft);
+    } else {
+      const locateOpts = {
+        ringScale: this.ringScale,
+        parallaxDir: this.parallaxDir,
+        perspectiveSkew: this.perspectiveSkew,
+        confidenceThreshold: confThresh,
+        blackPointsMode: this.config.blackPointsMode !== false,
+      };
+
+      const perFrameDets: (readonly DartDetection[])[] = [];
+
+      // Always include the clean stacked detection in the consensus pool
+      perFrameDets.push(locateDartsInFrame(analysis, locateOpts, slotsLeft));
+
+      // Pair frames 2-by-2 in low light to suppress ISO spikes while keeping samples independent
+      if (this.lighting.isLowLight && frames.length >= 4) {
+        for (let i = 0; i < frames.length - 1; i += 2) {
+          const a = frames[i];
+          const b = frames[i + 1];
+          const pair = new Float32Array(a.length);
+          for (let k = 0; k < a.length; k++) pair[k] = (a[k] + b[k]) * 0.5;
+          const fa = analyzeDartDifference(pair, this.currentStepRef, this.config);
+          perFrameDets.push(locateDartsInFrame(fa, locateOpts, slotsLeft));
+        }
+      } else {
+        const step = frames.length > 4 ? frames.length / 4 : 1;
+        for (let idx = 0; idx < frames.length && perFrameDets.length < 5; idx += step) {
+          const fi = Math.min(frames.length - 1, Math.floor(idx));
+          const fa = analyzeDartDifference(frames[fi], this.currentStepRef, this.config);
+          perFrameDets.push(locateDartsInFrame(fa, locateOpts, slotsLeft));
+        }
+      }
+
+      detections = computeMedianConsensus(perFrameDets, { ringScale: this.ringScale }).slice(
+        0,
+        slotsLeft
+      );
+    }
+
+    return this.commitDetections(detections, settledRGB, analysis, nowMs);
   }
 
   /**
@@ -463,7 +596,22 @@ export class DartVisionTracker {
       slotsLeft
     );
 
+    return this.commitDetections(detections, settledRGB, analysis, nowMs);
+  }
+
+  private commitDetections(
+    detections: readonly DartDetection[],
+    settledRGB: Float32Array,
+    analysis: ForegroundAnalysis,
+    nowMs: number
+  ): DartDetection | null {
+    if (!this.currentStepRef || !this.emptyBoardRef) return null;
+
     if (detections.length > 0) {
+      // Save before/after pair for Active Learning dataset capture before advancing currentStepRef
+      this.lastBeforeRef = new Float32Array(this.currentStepRef);
+      this.lastSettledRGB = new Float32Array(settledRGB);
+
       this.lastDartTimestamp = nowMs;
       this.currentStepRef = new Float32Array(settledRGB);
 
@@ -472,6 +620,7 @@ export class DartVisionTracker {
         const det = detections[i];
         this.dartCountOnBoard++;
         this.lastConfidence = det.confidence;
+        this.lastWireDistanceMm = det.wireDistanceMm;
         this.state = this.dartCountOnBoard >= 3 ? 'WAIT_PULLOUT' : 'IDLE_READY';
         this.callbacks.onDartDetected(det, this.lastDiagnosticRGBA);
       }
@@ -507,6 +656,35 @@ export class DartVisionTracker {
     return null;
   }
 
+  /** Helper used by visionWorker when integrating an external async backend (e.g. ONNX). */
+  getDetectionContext(): {
+    currentStepRef: Float32Array | null;
+    emptyBoardRef: Float32Array | null;
+    config: DetectionConfig;
+    ringScale: number;
+    parallaxDir: Point2D | null;
+    perspectiveSkew: number;
+    dartCountOnBoard: number;
+    turnLockedComplete: boolean;
+    recentAcoustic: boolean;
+    lighting: RoomLightingMetrics;
+    autoPulloutEnabled: boolean;
+  } {
+    return {
+      currentStepRef: this.currentStepRef,
+      emptyBoardRef: this.emptyBoardRef,
+      config: { ...this.config },
+      ringScale: this.ringScale,
+      parallaxDir: this.parallaxDir,
+      perspectiveSkew: this.perspectiveSkew,
+      dartCountOnBoard: this.dartCountOnBoard,
+      turnLockedComplete: this.turnLockedComplete,
+      recentAcoustic: this.acousticArmed && performance.now() - this.lastAcousticImpactAt < 1800,
+      lighting: this.lighting,
+      autoPulloutEnabled: this.autoPulloutEnabled,
+    };
+  }
+
   private emitTelemetry(motionEnergy: number, nowMs: number): void {
     if (!this.callbacks.onTelemetry) return;
     this.callbacks.onTelemetry({
@@ -516,6 +694,8 @@ export class DartVisionTracker {
       lighting: this.lighting,
       lastShadowPixelsRejected: this.lastShadowPixelsRejected,
       lastConfidence: this.lastConfidence,
+      lastWireDistanceMm: this.lastWireDistanceMm,
+      wantsHighRes: this.wantsHighResFrame(),
       acousticArmed: this.acousticArmed,
       lastAcousticSpikeMs:
         this.lastAcousticImpactAt > 0 ? Math.round(nowMs - this.lastAcousticImpactAt) : -1,
