@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import sharp from 'sharp';
 import { describe, expect, it } from 'vitest';
+import { buildZipArchive } from '../utils/zipBuilder';
 import { autoDetectDartboard } from './autoDetectBoard';
 import {
   CALIBRATION_ANCHORS,
@@ -885,5 +886,28 @@ describe('Pro Accuracy v2 — Stage 2 (ONNX DeepDarts/YOLO Pre/Post-Processing &
     expect(fused[0].wireDistanceMm).toBeCloseTo(4.0, 1);
   });
 });
+
+describe('Pro Accuracy v2 — Stage 3 (Active Learning ZIP Exporter)', () => {
+  it('produces a valid STORE ZIP archive with PK local header and EOCD record', async () => {
+    const manifest = new TextEncoder().encode(JSON.stringify({ schema: 'dartvision-active-learning-v1', sampleCount: 1 }));
+    const fakeJpg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+
+    const blob = buildZipArchive([
+      { path: 'annotations.json', data: manifest },
+      { path: 'images/s_1_after.jpg', data: fakeJpg },
+    ]);
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const dv = new DataView(bytes.buffer);
+
+    // Local file header signature PK\x03\x04
+    expect(dv.getUint32(0, true)).toBe(0x04034b50);
+    // EOCD signature PK\x05\x06 at tail (22 bytes before end)
+    expect(dv.getUint32(bytes.byteLength - 22, true)).toBe(0x06054b50);
+    // Total entries in EOCD = 2
+    expect(dv.getUint16(bytes.byteLength - 12, true)).toBe(2);
+    expect(dv.getUint16(bytes.byteLength - 14, true)).toBe(2);
+  });
+});
+
 
 

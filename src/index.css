@@ -1561,3 +1561,61 @@ button {
 .telemetry-row {
   flex-wrap: wrap;
 }
+
+/* Pro Accuracy v2: Stage 3 video test harness & Active Learning tools */
+.diag-tools-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.diag-tools-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.video-test-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(72, 160, 220, 0.35);
+  background: rgba(72, 160, 220, 0.08);
+}
+
+.video-test-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.78rem;
+  color: var(--text-primary);
+}
+
+.video-test-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 65%;
+  font-weight: 600;
+}
+
+.video-test-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.video-scrubber {
+  width: 100%;
+  accent-color: var(--accent-brass);
+  cursor: pointer;
+}
+
