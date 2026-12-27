@@ -1,0 +1,1671 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BarChart3,
+  Camera,
+  CheckCircle2,
+  Crosshair,
+  Eye,
+  Flashlight,
+  Grid3X3,
+  Mic,
+  MicOff,
+  RefreshCw,
+  RotateCcw,
+  Settings2,
+  SkipForward,
+  SlidersHorizontal,
+  Sparkles,
+  Target,
+  Trophy,
+  Undo2,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import { getCheckoutSuggestion } from '../game/checkoutTable';
+import {
+  type MatchState,
+  advanceToNextPlayer,
+  computeThreeDartAverage,
+  recordDartThrow,
+  replaceCurrentTurnDart,
+  startNextLeg,
+  undoLastAction,
+} from '../game/gameEngine';
+import {
+  type VoiceMode,
+  announceNextPlayerTurn,
+  announceSingleDart,
+  announceVisitSummary,
+  playTone,
+  speakPolish,
+  unlockAudioOnGesture,
+} from '../game/voiceCaller';
+import {
+  applyCameraTrackConstraint,
+  createWakeLockController,
+  startRearCamera,
+  type CameraSession,
+} from '../utils/camera';
+import { AcousticImpactAssist } from '../vision/acousticAssist';
+import {
+  BOARD_MM,
+  type DartScoreResult,
+  WARP_CENTER,
+  WARP_SIZE,
+  createManualScore,
+  polarToCanonical,
+} from '../vision/boardGeometry';
+import { DartVisionTracker, type TrackerTelemetry } from '../vision/dartTracker';
+import {
+  type BoardCalibration,
+  buildHomographyBundle,
+  warpFrameToCanonicalRGB,
+} from '../vision/homography';
+import {
+  DEFAULT_DETECTION_CONFIG,
+  type DetectionConfig,
+  FrameStacker,
+} from '../vision/shadowInvariant';
+import {
+  DART_STYLE_PRESETS,
+  DEFAULT_SIM_ENV,
+  type SimulatedDartSpec,
+  type SimulationEnvironment,
+  build3DSideTripodCamera,
+  generateSyntheticCanonicalBoard,
+  makeSimulatedDart,
+  renderSimulatedDartsOnBoard,
+} from '../vision/simulator';
+import type { DartDetection } from '../vision/tipLocator';
+import { DartKeypad } from './DartKeypad';
+import { type BoardMarker, InteractiveDartboard } from './InteractiveDartboard';
+
+type VisionTab = 'live' | 'diagnostic' | 'board' | 'keypad';
+
+interface TripodAnglePreset {
+  id: string;
+  label: string;
+  yawDeg: number;
+  pitchDeg: number;
+  distanceMm: number;
+}
+
+const SIM_TRIPOD_PRESETS: readonly TripodAnglePreset[] = [
+  { id: 'side-left-45', label: 'Statyw z boku z lewej (45°)', yawDeg: -45, pitchDeg: -8, distanceMm: 820 },
+  { id: 'side-right-45', label: 'Statyw z boku z prawej (45°)', yawDeg: 45, pitchDeg: -8, distanceMm: 820 },
+  { id: 'low-left-38', label: 'Statyw z boku z dołu (38° / -20°)', yawDeg: -38, pitchDeg: -20, distanceMm: 840 },
+  { id: 'front-0', label: 'Statyw na wprost (0°)', yawDeg: 0, pitchDeg: -10, distanceMm: 850 },
+] as const;
+
+interface LiveMatchViewProps {
+  mode: 'camera' | 'simulator';
+  match: MatchState;
+  calibration: BoardCalibration | null;
+  preferredDeviceId?: string;
+  onMatchChange: React.Dispatch<React.SetStateAction<MatchState>>;
+  onRecalibrate: () => void;
+  onRematch: () => void;
+  onExitToLobby: () => void;
+}
+
+const DEFAULT_TELEMETRY: TrackerTelemetry = {
+  state: 'NEEDS_REFERENCE',
+  motionEnergy: 0,
+  dartCountOnBoard: 0,
+  lighting: {
+    meanLuma: 100,
+    noiseSigma: 3.0,
+    isLowLight: false,
+    sideGradientRatio: 1.05,
+    qualityScore: 86,
+    statusLabel: 'Dobre',
+    recommendedProfile: 'Dobre · stacking 6 kl.',
+  },
+  lastShadowPixelsRejected: 0,
+  lastConfidence: 0,
+  acousticArmed: false,
+  lastAcousticSpikeMs: -1,
+  perspectiveSkew: 0,
+};
+
+function drawCanonicalBoardOverlay(
+  ctx: CanvasRenderingContext2D,
+  ringScale: number,
+  detections: DartDetection[]
+): void {
+  const drawCircle = (r: number, color: string, width: number) => {
+    ctx.beginPath();
+    ctx.arc(WARP_CENTER, WARP_CENTER, r * ringScale, 0, Math.PI * 2);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.stroke();
+  };
+
+  drawCircle(BOARD_MM.DOUBLE_OUTER_R, 'rgba(214, 165, 92, 0.55)', 1.2);
+  drawCircle(BOARD_MM.DOUBLE_INNER_R, 'rgba(214, 165, 92, 0.35)', 0.9);
+  drawCircle(BOARD_MM.TREBLE_OUTER_R, 'rgba(34, 153, 94, 0.55)', 1.1);
+  drawCircle(BOARD_MM.TREBLE_INNER_R, 'rgba(34, 153, 94, 0.4)', 0.9);
+  drawCircle(BOARD_MM.OUTER_BULL_R, 'rgba(242, 237, 226, 0.5)', 0.9);
+  drawCircle(BOARD_MM.INNER_BULL_R, 'rgba(204, 63, 53, 0.7)', 1.1);
+
+  ctx.strokeStyle = 'rgba(242, 237, 226, 0.2)';
+  ctx.lineWidth = 0.8;
+  for (let s = 0; s < 20; s++) {
+    const rad = ((s * 18 - 9 - 90) * Math.PI) / 180;
+    ctx.beginPath();
+    ctx.moveTo(
+      WARP_CENTER + Math.cos(rad) * BOARD_MM.OUTER_BULL_R * ringScale,
+      WARP_CENTER + Math.sin(rad) * BOARD_MM.OUTER_BULL_R * ringScale
+    );
+    ctx.lineTo(
+      WARP_CENTER + Math.cos(rad) * BOARD_MM.DOUBLE_OUTER_R * ringScale,
+      WARP_CENTER + Math.sin(rad) * BOARD_MM.DOUBLE_OUTER_R * ringScale
+    );
+    ctx.stroke();
+  }
+
+  detections.forEach((det, idx) => {
+    ctx.beginPath();
+    ctx.moveTo(det.flight.x, det.flight.y);
+    ctx.lineTo(det.tip.x, det.tip.y);
+    ctx.strokeStyle = 'rgba(214, 165, 92, 0.92)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([4, 3]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.beginPath();
+    ctx.arc(det.tip.x, det.tip.y, 8, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(204, 63, 53, 0.28)';
+    ctx.fill();
+    ctx.strokeStyle = '#ff6b61';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(det.tip.x, det.tip.y, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+
+    const text = `${idx + 1}. ${det.score.label}`;
+    ctx.font = '700 12px "JetBrains Mono", monospace';
+    const tw = ctx.measureText(text).width + 12;
+    const bx = Math.min(WARP_SIZE - tw - 4, Math.max(4, det.tip.x + 10));
+    const by = Math.max(4, det.tip.y - 22);
+    ctx.fillStyle = 'rgba(13, 16, 15, 0.9)';
+    ctx.beginPath();
+    ctx.roundRect(bx, by, tw, 20, 5);
+    ctx.fill();
+    ctx.strokeStyle = '#d6a55c';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = '#f2ede2';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, bx + 6, by + 10.5);
+  });
+}
+
+function rgbFloatToImageData(rgb: Float32Array, out: ImageData): void {
+  const data = out.data;
+  const n = WARP_SIZE * WARP_SIZE;
+  for (let p = 0; p < n; p++) {
+    const s = p * 3;
+    const d = p * 4;
+    data[d] = rgb[s];
+    data[d + 1] = rgb[s + 1];
+    data[d + 2] = rgb[s + 2];
+    data[d + 3] = 255;
+  }
+}
+
+export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
+  mode,
+  match,
+  calibration,
+  preferredDeviceId,
+  onMatchChange,
+  onRecalibrate,
+  onRematch,
+  onExitToLobby,
+}) => {
+  const [activeTab, setActiveTab] = useState<VisionTab>('live');
+  const [editingSlot, setEditingSlot] = useState<number | null>(null);
+  const [showCvDrawer, setShowCvDrawer] = useState(false);
+  const [showStatsModal, setShowStatsModal] = useState(false);
+  const [voiceMode, setVoiceMode] = useState<VoiceMode>(
+    match.settings.voiceCaller ? 'full' : 'off'
+  );
+  const [torchOn, setTorchOn] = useState(false);
+  const [hasTorch, setHasTorch] = useState(false);
+  const [acousticOn, setAcousticOn] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+
+  const [cvConfig, setCvConfig] = useState<DetectionConfig>({ ...DEFAULT_DETECTION_CONFIG });
+  const [telemetry, setTelemetry] = useState<TrackerTelemetry>(DEFAULT_TELEMETRY);
+  const [turnDetections, setTurnDetections] = useState<DartDetection[]>([]);
+  const [lastBanner, setLastBanner] = useState<string | null>(null);
+
+  // Simulator state (supports true 3D side-tripod angles & all 6 dart colors/shapes!)
+  const [simEnv, setSimEnv] = useState<SimulationEnvironment>({ ...DEFAULT_SIM_ENV });
+  const [simTripodId, setSimTripodId] = useState<string>(SIM_TRIPOD_PRESETS[0].id);
+  const [simDartStyleId, setSimDartStyleId] = useState<string>(DART_STYLE_PRESETS[0].id);
+  const simBaseBoardRef = useRef<Float32Array | null>(null);
+  const simCurrentRGBRef = useRef<Float32Array | null>(null);
+  const simDartsRef = useRef<SimulatedDartSpec[]>([]);
+
+  const simTripod = useMemo(
+    () => SIM_TRIPOD_PRESETS.find((t) => t.id === simTripodId) ?? SIM_TRIPOD_PRESETS[0],
+    [simTripodId]
+  );
+  const simDartStyle = useMemo(
+    () => DART_STYLE_PRESETS.find((d) => d.id === simDartStyleId) ?? DART_STYLE_PRESETS[0],
+    [simDartStyleId]
+  );
+
+  // Camera & canvas refs
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const sessionRef = useRef<CameraSession | null>(null);
+  const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const diagCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const grabCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const warpBufferRef = useRef<Float32Array>(new Float32Array(WARP_SIZE * WARP_SIZE * 3));
+  const liveImgDataRef = useRef<ImageData | null>(null);
+  const diagImgDataRef = useRef<ImageData | null>(null);
+  const trackerRef = useRef<DartVisionTracker | null>(null);
+  const acousticRef = useRef<AcousticImpactAssist | null>(null);
+  const turnDetectionsRef = useRef<DartDetection[]>([]);
+  const matchRef = useRef<MatchState>(match);
+  const voiceModeRef = useRef<VoiceMode>(voiceMode);
+
+  useEffect(() => {
+    matchRef.current = match;
+  }, [match]);
+
+  useEffect(() => {
+    voiceModeRef.current = voiceMode;
+  }, [voiceMode]);
+
+  useEffect(() => {
+    turnDetectionsRef.current = turnDetections;
+  }, [turnDetections]);
+
+  const activePlayer = match.players[match.currentPlayerIndex];
+  const currentVisitPts = match.turnBust
+    ? 0
+    : match.currentTurnDarts.reduce((s, d) => s + d.score.points, 0);
+  const dartsLeft = Math.max(0, 3 - match.currentTurnDarts.length);
+
+  const checkoutRoute = useMemo(() => {
+    if (match.turnBust || match.legWinnerId || match.matchWinnerId) return null;
+    return getCheckoutSuggestion(activePlayer.remaining, dartsLeft, match.settings.outRule);
+  }, [
+    activePlayer.remaining,
+    dartsLeft,
+    match.settings.outRule,
+    match.turnBust,
+    match.legWinnerId,
+    match.matchWinnerId,
+  ]);
+
+  const getPlayerLastVisit = (playerId: string): string => {
+    const found = match.history.find((h) => h.playerId === playerId);
+    if (!found) return '—';
+    return found.wasBust ? 'FURA' : `${found.visitPoints}`;
+  };
+
+  // Apply score through game engine + trigger DartCounter-style Polish Voice Caller
+  const handleScoredHit = useCallback(
+    (
+      score: DartScoreResult,
+      source: 'camera' | 'manual' | 'simulator',
+      meta?: { confidence?: number; shadowPixelsRejected?: number }
+    ) => {
+      const res = recordDartThrow(matchRef.current, score, {
+        source,
+        confidence: meta?.confidence,
+        shadowPixelsRejected: meta?.shadowPixelsRejected,
+      });
+
+      if (res.event === 'ignored') return;
+
+      matchRef.current = res.nextState;
+      onMatchChange(() => res.nextState);
+
+      const nextActive = res.nextState.players[res.nextState.currentPlayerIndex];
+      const dartsInTurn = res.nextState.currentTurnDarts.length;
+      const visitSum = res.nextState.currentTurnDarts.reduce((s, d) => s + d.score.points, 0);
+      const winnerName = res.nextState.legWinnerId
+        ? res.nextState.players.find((p) => p.id === res.nextState.legWinnerId)?.name ?? ''
+        : '';
+
+      if (res.event === 'match_won') {
+        playTone('win');
+        speakPolish(`Koniec meczu! Wygrywa ${winnerName}!`, voiceModeRef.current !== 'off');
+        setLastBanner(`Mecz wygrany przez ${winnerName}!`);
+      } else if (res.event === 'leg_won') {
+        playTone('win');
+        speakPolish(`Checkout! Leg dla ${winnerName}!`, voiceModeRef.current !== 'off');
+        setLastBanner(`Leg wygrany przez ${winnerName}!`);
+      } else if (res.event === 'bust') {
+        playTone('bust');
+        speakPolish(
+          `Fura! ${nextActive.name}, nadal zostało ${nextActive.remaining}.`,
+          voiceModeRef.current !== 'off'
+        );
+        setLastBanner(`FURA! Wynik przywrócony do ${nextActive.remaining}.`);
+      } else {
+        if (score.ring === 'INNER_BULL' || score.ring === 'OUTER_BULL') playTone('bull');
+        else if (score.multiplier === 3) playTone('treble');
+        else playTone('hit');
+
+        if (dartsInTurn === 3) {
+          const nextCheckout = getCheckoutSuggestion(
+            nextActive.remaining,
+            3,
+            res.nextState.settings.outRule
+          );
+          announceVisitSummary(
+            nextActive.name,
+            visitSum,
+            nextActive.remaining,
+            nextCheckout,
+            voiceModeRef.current
+          );
+          setLastBanner(
+            visitSum === 180
+              ? `180! Maksymalna tura · Zostało ${nextActive.remaining}`
+              : `Wykryto ${score.label} · Suma tury: ${visitSum} (zostało ${nextActive.remaining})`
+          );
+        } else {
+          announceSingleDart(score.label, score.points, voiceModeRef.current);
+          setLastBanner(`Wykryto ${score.label} (${score.points} pkt)`);
+        }
+      }
+    },
+    [onMatchChange]
+  );
+
+  const paintCanonicalLive = useCallback(
+    (rgb: Float32Array, detections: DartDetection[]) => {
+      const canvas = liveCanvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      if (!liveImgDataRef.current) {
+        liveImgDataRef.current = ctx.createImageData(WARP_SIZE, WARP_SIZE);
+      }
+      rgbFloatToImageData(rgb, liveImgDataRef.current);
+      ctx.putImageData(liveImgDataRef.current, 0, 0);
+      drawCanonicalBoardOverlay(ctx, calibration?.ringScale ?? 1.0, detections);
+    },
+    [calibration?.ringScale]
+  );
+
+  const paintDiagnosticCanvas = useCallback(
+    (diagRGBA: Uint8ClampedArray, detections: DartDetection[]) => {
+      const canvas = diagCanvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      if (!diagImgDataRef.current) {
+        diagImgDataRef.current = ctx.createImageData(WARP_SIZE, WARP_SIZE);
+      }
+      diagImgDataRef.current.data.set(diagRGBA);
+      ctx.putImageData(diagImgDataRef.current, 0, 0);
+      drawCanonicalBoardOverlay(ctx, calibration?.ringScale ?? 1.0, detections);
+    },
+    [calibration?.ringScale]
+  );
+
+  const onMatchChangeRef = useRef(onMatchChange);
+  const handleScoredHitRef = useRef(handleScoredHit);
+  const paintDiagnosticRef = useRef(paintDiagnosticCanvas);
+
+  useEffect(() => {
+    onMatchChangeRef.current = onMatchChange;
+  }, [onMatchChange]);
+
+  useEffect(() => {
+    handleScoredHitRef.current = handleScoredHit;
+  }, [handleScoredHit]);
+
+  useEffect(() => {
+    paintDiagnosticRef.current = paintDiagnosticCanvas;
+  }, [paintDiagnosticCanvas]);
+
+  // Initialize DartVisionTracker strictly once per mode mount
+  useEffect(() => {
+    const tracker = new DartVisionTracker({
+      onDartDetected: (detection, diagRGBA) => {
+        const nextDets = [...turnDetectionsRef.current, detection];
+        turnDetectionsRef.current = nextDets;
+        setTurnDetections(nextDets);
+        paintDiagnosticRef.current(diagRGBA, nextDets);
+        handleScoredHitRef.current(detection.score, mode === 'camera' ? 'camera' : 'simulator', {
+          confidence: detection.confidence,
+          shadowPixelsRejected: detection.shadowPixelsRejected,
+        });
+      },
+      onPulloutDetected: () => {
+        playTone('pullout');
+        turnDetectionsRef.current = [];
+        setTurnDetections([]);
+        if (matchRef.current.settings.autoNextOnPullout && !matchRef.current.matchWinnerId) {
+          const prev = matchRef.current;
+          if (prev.currentTurnDarts.length > 0 || prev.legWinnerId) {
+            const next = advanceToNextPlayer(prev);
+            matchRef.current = next;
+            onMatchChangeRef.current(() => next);
+            const nextP = next.players[next.currentPlayerIndex];
+            if (nextP) {
+              announceNextPlayerTurn(nextP.name, nextP.remaining, voiceModeRef.current);
+            }
+          }
+          setLastBanner('Wyjęto lotki — automatyczna zmiana gracza!');
+        } else {
+          setLastBanner('Wykryto wyjęcie lotek — tarcza czysta.');
+        }
+      },
+      onReferenceCaptured: (metrics, tunedConfig) => {
+        setCvConfig(tunedConfig);
+        playTone('calibrate');
+        setLastBanner(`Skalibrowano warunki: ${metrics.recommendedProfile} (σ=${metrics.noiseSigma.toFixed(1)})`);
+      },
+      onTelemetry: (tel) => {
+        setTelemetry(tel);
+      },
+    });
+
+    tracker.setAutoPullout(matchRef.current.settings.autoNextOnPullout);
+    trackerRef.current = tracker;
+    return () => {
+      trackerRef.current = null;
+    };
+  }, [mode]);
+
+  useEffect(() => {
+    trackerRef.current?.updateConfig(cvConfig);
+  }, [cvConfig]);
+
+  useEffect(() => {
+    if (activeTab === 'diagnostic' && trackerRef.current) {
+      paintDiagnosticCanvas(trackerRef.current.getLastDiagnosticRGBA(), turnDetections);
+    } else if (activeTab === 'live' && mode === 'simulator' && simCurrentRGBRef.current) {
+      paintCanonicalLive(simCurrentRGBRef.current, turnDetections);
+    }
+  }, [activeTab, mode, paintCanonicalLive, paintDiagnosticCanvas, turnDetections]);
+
+  // MODE A: Real Tripod Camera Loop (front OR side-mounted!) + Screen Wake Lock
+  useEffect(() => {
+    if (mode !== 'camera') return;
+    const wakeLock = createWakeLockController();
+    wakeLock.acquire();
+
+    let cancelled = false;
+    let loopTimer: number | null = null;
+
+    const start = async () => {
+      try {
+        setCameraError(null);
+        const session = await startRearCamera(preferredDeviceId);
+        if (cancelled) {
+          session.stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        sessionRef.current = session;
+        setHasTorch(session.capabilities.hasTorch);
+        if (videoRef.current) {
+          videoRef.current.srcObject = session.stream;
+          await videoRef.current.play();
+        }
+        trackerRef.current?.startReferenceCapture(12);
+
+        const grabW = 640;
+        const processFrame = () => {
+          if (cancelled) return;
+          const video = videoRef.current;
+          const tracker = trackerRef.current;
+          if (video && video.readyState >= 2 && tracker && calibration) {
+            const grabH = Math.max(
+              240,
+              Math.round((video.videoHeight / Math.max(1, video.videoWidth)) * grabW)
+            );
+            if (!grabCanvasRef.current) grabCanvasRef.current = document.createElement('canvas');
+            const gCanvas = grabCanvasRef.current;
+            if (gCanvas.width !== grabW || gCanvas.height !== grabH) {
+              gCanvas.width = grabW;
+              gCanvas.height = grabH;
+            }
+            const gCtx = gCanvas.getContext('2d', { willReadFrequently: true });
+            if (gCtx) {
+              gCtx.drawImage(video, 0, 0, grabW, grabH);
+              const imgData = gCtx.getImageData(0, 0, grabW, grabH);
+              const bundle = buildHomographyBundle(calibration.pointsNorm, grabW, grabH);
+              if (bundle) {
+                tracker.setGeometryContext(
+                  calibration.ringScale,
+                  bundle.parallaxDir,
+                  bundle.perspectiveSkew
+                );
+                const warped = warpFrameToCanonicalRGB(
+                  imgData.data,
+                  grabW,
+                  grabH,
+                  bundle.canonicalToSrc,
+                  warpBufferRef.current
+                );
+                tracker.processCanonicalFrame(warped, performance.now());
+                paintCanonicalLive(warped, turnDetectionsRef.current);
+              }
+            }
+          }
+          loopTimer = window.setTimeout(processFrame, 66);
+        };
+
+        loopTimer = window.setTimeout(processFrame, 120);
+      } catch (err) {
+        setCameraError(
+          err instanceof Error ? err.message : 'Nie udało się uruchomić kamery.'
+        );
+      }
+    };
+
+    start();
+
+    return () => {
+      cancelled = true;
+      if (loopTimer !== null) clearTimeout(loopTimer);
+      if (sessionRef.current) {
+        sessionRef.current.stream.getTracks().forEach((t) => t.stop());
+        sessionRef.current = null;
+      }
+      wakeLock.release();
+    };
+  }, [mode, preferredDeviceId, calibration, paintCanonicalLive]);
+
+  // MODE B: Physically Realistic 3D Side-Tripod CV Simulator Initialization
+  const rebuildSimulatorBoard = useCallback(
+    (env: SimulationEnvironment, tripod: TripodAnglePreset) => {
+      const clean = generateSyntheticCanonicalBoard({ lightLevel: env.lightLevel }, 2026);
+      simBaseBoardRef.current = clean;
+      simDartsRef.current = [];
+      turnDetectionsRef.current = [];
+      setTurnDetections([]);
+
+      // Build real 3D side-tripod camera & compute its exact projective homography parallax!
+      const cam3D = build3DSideTripodCamera({
+        yawDeg: tripod.yawDeg,
+        pitchDeg: tripod.pitchDeg,
+        distanceMm: tripod.distanceMm,
+      });
+      const bundle = buildHomographyBundle(cam3D.pointsNorm, cam3D.frameW, cam3D.frameH);
+      if (bundle) {
+        trackerRef.current?.setGeometryContext(1.0, bundle.parallaxDir, bundle.perspectiveSkew);
+      }
+
+      const stack = new FrameStacker();
+      for (let f = 0; f < 10; f++) {
+        stack.addFrame(renderSimulatedDartsOnBoard(clean, [], { ...env, exposureShift: 1.0 }, 10 + f));
+      }
+      const { rgb: refRGB, metrics } = stack.finalize();
+      simCurrentRGBRef.current = refRGB;
+      trackerRef.current?.setReferenceDirectly(refRGB, metrics);
+      paintCanonicalLive(refRGB, []);
+    },
+    [paintCanonicalLive]
+  );
+
+  useEffect(() => {
+    if (mode !== 'simulator') return;
+    rebuildSimulatorBoard(simEnv, simTripod);
+  }, [mode, simEnv.lightLevel, simEnv.isoNoise, simTripod, rebuildSimulatorBoard]);
+
+  // Throw a physically projected 3D dart (from selected side-tripod angle & dart style) into live CV!
+  const handleSimulatorThrowAt = (boardX: number, boardY: number) => {
+    if (mode !== 'simulator' || !simBaseBoardRef.current || !trackerRef.current) return;
+    if (match.currentTurnDarts.length >= 3 || match.turnBust || match.legWinnerId) return;
+    unlockAudioOnGesture();
+
+    const cam3D = build3DSideTripodCamera({
+      yawDeg: simTripod.yawDeg,
+      pitchDeg: simTripod.pitchDeg,
+      distanceMm: simTripod.distanceMm,
+    });
+    const proj = cam3D.projectDartToCanonical({ x: boardX, y: boardY }, 142);
+
+    const newDart = makeSimulatedDart(
+      { x: boardX, y: boardY },
+      proj.leanAngleDeg,
+      proj.lengthMm,
+      simDartStyle.flightColor,
+      simDartStyle
+    );
+
+    const allDarts = [...simDartsRef.current, newDart];
+    simDartsRef.current = allDarts;
+
+    const stackCount = cvConfig.stackedFrames ?? 8;
+    const stack = new FrameStacker();
+    const expShift = 0.94 + Math.random() * 0.14;
+    for (let f = 0; f < stackCount; f++) {
+      stack.addFrame(
+        renderSimulatedDartsOnBoard(
+          simBaseBoardRef.current,
+          allDarts,
+          { ...simEnv, exposureShift: expShift },
+          Math.floor(Math.random() * 10000) + f
+        )
+      );
+    }
+    const { rgb: settledRGB } = stack.finalize();
+    simCurrentRGBRef.current = settledRGB;
+
+    trackerRef.current.updateConfig({ ...cvConfig, stackedFrames: stackCount });
+    const det = trackerRef.current.evaluateSettledFrame(settledRGB, performance.now());
+
+    paintCanonicalLive(settledRGB, turnDetectionsRef.current);
+    paintDiagnosticCanvas(trackerRef.current.getLastDiagnosticRGBA(), turnDetectionsRef.current);
+
+    if (!det) {
+      setLastBanner('Silnik CV nie wykrył lotki — kliknij „Kalibruj warunki” lub zwiększ czułość.');
+    }
+  };
+
+  const handleSimulatorPullout = () => {
+    if (mode !== 'simulator' || !simBaseBoardRef.current || !trackerRef.current) return;
+    simDartsRef.current = [];
+    const stackCount = cvConfig.stackedFrames ?? 8;
+    const stack = new FrameStacker();
+    for (let f = 0; f < stackCount; f++) {
+      stack.addFrame(
+        renderSimulatedDartsOnBoard(simBaseBoardRef.current, [], { ...simEnv, exposureShift: 1.0 }, 900 + f)
+      );
+    }
+    const { rgb } = stack.finalize();
+    simCurrentRGBRef.current = rgb;
+    trackerRef.current.updateConfig({ ...cvConfig, stackedFrames: stackCount });
+    trackerRef.current.evaluateSettledFrame(rgb, performance.now());
+    paintCanonicalLive(rgb, []);
+    paintDiagnosticCanvas(trackerRef.current.getLastDiagnosticRGBA(), []);
+  };
+
+  const handleLiveCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (mode !== 'simulator') return;
+    const canvas = e.currentTarget;
+    const rect = canvas.getBoundingClientRect();
+    const x = ((e.clientX - rect.left) / rect.width) * WARP_SIZE;
+    const y = ((e.clientY - rect.top) / rect.height) * WARP_SIZE;
+    handleSimulatorThrowAt(x, y);
+  };
+
+  // One-Tap "Kalibruj warunki (Światło / Cień)" button
+  const handleCalibrateConditions = () => {
+    unlockAudioOnGesture();
+    turnDetectionsRef.current = [];
+    setTurnDetections([]);
+    if (mode === 'simulator') {
+      rebuildSimulatorBoard(simEnv, simTripod);
+    } else {
+      trackerRef.current?.startReferenceCapture(12);
+      setLastBanner('Kalibrowanie pod bieżące światło i cienie (nie rzucaj przez 1 s)...');
+    }
+  };
+
+  const handleToggleAcoustic = async () => {
+    if (acousticOn) {
+      acousticRef.current?.stop();
+      acousticRef.current = null;
+      setAcousticOn(false);
+      trackerRef.current?.setAcousticArmed(false);
+      return;
+    }
+    const assist = new AcousticImpactAssist(() => {
+      trackerRef.current?.notifyAcousticImpact();
+    });
+    const ok = await assist.start();
+    if (ok) {
+      acousticRef.current = assist;
+      setAcousticOn(true);
+      trackerRef.current?.setAcousticArmed(true);
+      setLastBanner('Asysta mikrofonu aktywna — nasłuch uderzenia lotki w sizal.');
+    } else {
+      setLastBanner('Brak dostępu do mikrofonu — detekcja wizyjna działa niezależnie.');
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      acousticRef.current?.stop();
+    };
+  }, []);
+
+  const handleToggleTorch = async () => {
+    const track = sessionRef.current?.track;
+    if (!track) return;
+    const next = !torchOn;
+    const ok = await applyCameraTrackConstraint(track, { torch: next });
+    if (ok) setTorchOn(next);
+  };
+
+  const handleCycleVoiceMode = () => {
+    unlockAudioOnGesture();
+    const order: VoiceMode[] = ['full', 'visit_only', 'off'];
+    const next = order[(order.indexOf(voiceMode) + 1) % order.length];
+    setVoiceMode(next);
+    if (next === 'full') {
+      setLastBanner('Lektor: pełny (czyta każdą lotkę + sumę 3 lotek i ile zostało).');
+      speakPolish('Lektor pełny włączony.', true);
+    } else if (next === 'visit_only') {
+      setLastBanner('Lektor: tryb DartCounter (czyta sumę 3 lotek i ile zostało).');
+      speakPolish('Lektor: tylko suma tury.', true);
+    } else {
+      setLastBanner('Lektor wyciszony.');
+    }
+  };
+
+  const handleNextPlayer = () => {
+    unlockAudioOnGesture();
+    setEditingSlot(null);
+    turnDetectionsRef.current = [];
+    setTurnDetections([]);
+    if (mode === 'simulator' && simBaseBoardRef.current) {
+      simDartsRef.current = [];
+      simCurrentRGBRef.current = new Float32Array(simBaseBoardRef.current);
+      trackerRef.current?.resetForNextTurn(false);
+      paintCanonicalLive(simCurrentRGBRef.current, []);
+    } else {
+      trackerRef.current?.resetForNextTurn(false);
+    }
+    const prev = matchRef.current;
+    const next = prev.legWinnerId ? startNextLeg(prev) : advanceToNextPlayer(prev);
+    matchRef.current = next;
+    onMatchChange(() => next);
+    const nextPlayer = next.players[next.currentPlayerIndex];
+    if (nextPlayer && !next.matchWinnerId) {
+      announceNextPlayerTurn(nextPlayer.name, nextPlayer.remaining, voiceModeRef.current);
+    }
+    setLastBanner(null);
+  };
+
+  const handleUndo = () => {
+    setEditingSlot(null);
+    const next = undoLastAction(matchRef.current);
+    matchRef.current = next;
+    onMatchChange(() => next);
+    if (turnDetectionsRef.current.length > 0) {
+      const trimmed = turnDetectionsRef.current.slice(0, -1);
+      turnDetectionsRef.current = trimmed;
+      setTurnDetections(trimmed);
+    }
+    setLastBanner('Cofnięto ostatni rzut.');
+  };
+
+  const handlePickManualScore = (score: DartScoreResult) => {
+    unlockAudioOnGesture();
+    if (editingSlot !== null) {
+      const next = replaceCurrentTurnDart(matchRef.current, editingSlot, score);
+      matchRef.current = next;
+      onMatchChange(() => next);
+      setLastBanner(`Poprawiono lotkę #${editingSlot + 1} na ${score.label}`);
+      setEditingSlot(null);
+      return;
+    }
+    handleScoredHit(score, 'manual');
+  };
+
+  const boardMarkers: BoardMarker[] = match.currentTurnDarts.map((d, i) => ({
+    id: d.id,
+    x: d.score.boardX,
+    y: d.score.boardY,
+    label: d.score.label,
+    index: i + 1,
+  }));
+
+  const stateBadgeText: Record<TrackerTelemetry['state'], string> = {
+    NEEDS_REFERENCE: 'Oczekiwanie na kalibrację',
+    CALIBRATING_REF: 'Kalibracja warunków (12 kl.)...',
+    IDLE_READY: 'Gotowy na rzut',
+    MOTION: 'Wykryto ruch...',
+    STABILIZING: 'Analiza grotu (stacking)...',
+    WAIT_PULLOUT: 'Wyjmij lotki z tarczy',
+  };
+
+  const voiceBadgeLabel =
+    voiceMode === 'full' ? 'Lektor: Pełny' : voiceMode === 'visit_only' ? 'Lektor: Suma 3' : 'Cisza';
+
+  return (
+    <main className="match-layout">
+      {mode === 'camera' && (
+        <video
+          ref={videoRef}
+          playsInline
+          muted
+          autoPlay
+          style={{ position: 'fixed', width: 1, height: 1, opacity: 0, pointerEvents: 'none' }}
+        />
+      )}
+
+      {/* LEFT COLUMN: DARTCOUNTER-STYLE BROADCAST SCOREBOARD + PLAYERS */}
+      <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div className="active-score-card">
+          <div className="active-score-top">
+            <div className="active-player-id">
+              <span
+                className="player-accent-bar"
+                style={{ backgroundColor: activePlayer.color }}
+              />
+              <div>
+                <div className="active-player-name">{activePlayer.name}</div>
+                <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
+                  {match.settings.startScore} ·{' '}
+                  {match.settings.outRule === 'double_out' ? 'Double Out' : 'Straight Out'} · Lotki:{' '}
+                  {activePlayer.dartsThrown}
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span className="leg-badge">
+                Leg {match.legNumber} · Do {match.settings.legsToWin}
+              </span>
+              <button
+                type="button"
+                id="btn-voice-mode"
+                className={`btn btn-sm ${voiceMode !== 'off' ? 'btn-secondary' : 'btn-ghost'}`}
+                title="Tryb lektora głosowego (kliknij aby przełączyć: Pełny / Tylko suma 3 lotek / Cisza)"
+                onClick={handleCycleVoiceMode}
+              >
+                {voiceMode !== 'off' ? <Volume2 size={14} /> : <VolumeX size={14} />}
+                <span>{voiceBadgeLabel}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="big-score-row">
+            <div id="active-remaining-score" className="big-score-value tabular">
+              {activePlayer.remaining}
+            </div>
+            <div className="big-score-meta">
+              <div className="visit-total-badge tabular">
+                Tura: {match.turnBust ? 'FURA' : `+${currentVisitPts}`}
+              </div>
+              <div className="avg-label tabular">
+                Śr. 3-lot:{' '}
+                {computeThreeDartAverage(
+                  activePlayer,
+                  match.turnBust ? 0 : currentVisitPts
+                ).toFixed(1)}
+              </div>
+              <div className="avg-label tabular">
+                Ost. tura: {getPlayerLastVisit(activePlayer.id)} · Legi: {activePlayer.legsWon}/
+                {match.settings.legsToWin}
+              </div>
+            </div>
+          </div>
+
+          {checkoutRoute && (
+            <div className="checkout-strip" aria-label="Podpowiedź checkoutu">
+              <span className="checkout-title">Checkout</span>
+              <div className="checkout-darts">
+                {checkoutRoute.map((step, i) => (
+                  <span key={`${step}-${i}`} className="checkout-step">
+                    {step}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* 3 Dart Slots */}
+          <div className="dart-slots">
+            {[0, 1, 2].map((idx) => {
+              const dart = match.currentTurnDarts[idx];
+              const isEditing = editingSlot === idx;
+              return (
+                <button
+                  key={idx}
+                  type="button"
+                  id={`dart-slot-${idx + 1}`}
+                  className={`dart-slot ${dart ? 'filled' : ''} ${
+                    isEditing ? 'editing' : ''
+                  } ${match.turnBust && dart ? 'bust' : ''}`}
+                  disabled={!dart}
+                  onClick={() => {
+                    if (!dart) return;
+                    if (isEditing) {
+                      setEditingSlot(null);
+                    } else {
+                      setEditingSlot(idx);
+                      setActiveTab('keypad');
+                    }
+                  }}
+                >
+                  <span className="dart-slot-num">
+                    {isEditing ? 'Popraw...' : `Lotka ${idx + 1}`}
+                  </span>
+                  <span className="dart-slot-label tabular">
+                    {dart ? dart.score.label : '—'}
+                  </span>
+                  <span className="dart-slot-pts tabular">
+                    {dart
+                      ? `${dart.score.points} pkt${
+                          dart.source === 'camera' || dart.source === 'simulator'
+                            ? ' · CV'
+                            : ' · Ręcz.'
+                        }`
+                      : 'Czeka'}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {match.turnBust && (
+            <div className="bust-banner">
+              <span>FURA! Wynik przywrócony do {match.turnStartRemaining}.</span>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={handleNextPlayer}>
+                Następny gracz
+              </button>
+            </div>
+          )}
+
+          {match.legWinnerId && !match.matchWinnerId && (
+            <div
+              className="bust-banner"
+              style={{
+                background: 'var(--accent-emerald-dim)',
+                borderColor: 'rgba(34, 153, 94, 0.45)',
+                color: '#bff1d4',
+              }}
+            >
+              <span>
+                <CheckCircle2 size={15} style={{ verticalAlign: '-2px', marginRight: 6 }} />
+                Leg {match.legNumber} wygrany!
+              </span>
+              <button type="button" className="btn btn-primary btn-sm" onClick={handleNextPlayer}>
+                Następny leg →
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Turn Quick Actions */}
+        <div className="match-actions">
+          <button
+            type="button"
+            id="btn-undo-dart"
+            className="btn btn-secondary"
+            disabled={match.undoStack.length === 0}
+            onClick={handleUndo}
+          >
+            <Undo2 size={16} /> Cofnij
+          </button>
+
+          <button
+            type="button"
+            id="btn-log-miss"
+            className="btn btn-secondary"
+            disabled={match.currentTurnDarts.length >= 3 || match.turnBust || Boolean(match.legWinnerId)}
+            onClick={() => handlePickManualScore(createManualScore(0, 0))}
+          >
+            <X size={16} /> Pudło (0)
+          </button>
+
+          <button
+            type="button"
+            id="btn-next-player"
+            className="btn btn-brass"
+            onClick={handleNextPlayer}
+          >
+            <SkipForward size={16} /> {match.legWinnerId ? 'Nowy leg' : 'Następny'}
+          </button>
+        </div>
+
+        {/* DartCounter-Style Players Strip */}
+        <div className="players-strip">
+          {match.players.map((p, idx) => {
+            const isActive = idx === match.currentPlayerIndex;
+            const liveTurnPts = isActive && !match.turnBust ? currentVisitPts : 0;
+            return (
+              <div
+                key={p.id}
+                className={`mini-player-card ${isActive ? 'active' : ''}`}
+              >
+                <div className="mini-player-left">
+                  <div className="mini-player-name">
+                    <span className="chip-dot" style={{ backgroundColor: p.color }} />
+                    {p.name}
+                  </div>
+                  <div className="mini-player-meta tabular">
+                    L:{p.legsWon} · Śr:{computeThreeDartAverage(p, liveTurnPts).toFixed(1)} · Ost:
+                    {getPlayerLastVisit(p.id)}
+                  </div>
+                </div>
+                <div className="mini-player-score tabular">{p.remaining}</div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Recent Visits + Utility Links */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 4 }}>
+          <span className="section-label" style={{ margin: 0 }}>
+            Ostatnie tury
+          </span>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              id="btn-open-stats"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setShowStatsModal(true)}
+            >
+              <BarChart3 size={14} /> Statystyki
+            </button>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onExitToLobby}>
+              Zmień graczy
+            </button>
+          </div>
+        </div>
+
+        {match.history.length > 0 && (
+          <div className="history-list" style={{ marginTop: 0 }}>
+            {match.history.slice(0, 4).map((v) => (
+              <div key={v.id} className="history-item">
+                <div>
+                  <strong>{v.playerName}</strong>
+                  <div className="history-darts">
+                    {v.darts.map((d) => (
+                      <span key={d.id}>{d.score.label}</span>
+                    ))}
+                  </div>
+                </div>
+                <div style={{ textAlign: 'right' }} className="mono">
+                  <strong style={{ color: v.wasBust ? '#f4877f' : 'var(--accent-brass)' }}>
+                    {v.wasBust ? 'FURA' : `+${v.visitPoints}`}
+                  </strong>
+                  <div style={{ fontSize: '0.7rem', color: 'var(--text-secondary)' }}>
+                    zostało {v.remainingAfter}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* RIGHT COLUMN: LIVE VISION + ONE-TAP CONDITION CALIBRATOR + KEYPAD/BOARD */}
+      <section className="vision-panel" aria-label="Podgląd wizyjny i detekcja">
+        {/* Prominent One-Tap Room Condition Calibrator Bar */}
+        <div className="calibrate-bar">
+          <div className="calibrate-profile-text">
+            <Sparkles size={14} color="#22995e" />
+            <span>
+              Profil: <strong>{telemetry.lighting.recommendedProfile}</strong>
+            </span>
+          </div>
+          <button
+            type="button"
+            id="btn-calibrate-conditions"
+            className="btn btn-primary btn-sm"
+            onClick={handleCalibrateConditions}
+          >
+            <RefreshCw size={13} /> Kalibruj warunki (Światło / Cień)
+          </button>
+        </div>
+
+        <div className="vision-tabs">
+          <div className="vision-tab-group">
+            <button
+              type="button"
+              id="tab-vision-live"
+              className={`vision-tab ${activeTab === 'live' ? 'active' : ''}`}
+              onClick={() => {
+                setActiveTab('live');
+                setEditingSlot(null);
+              }}
+            >
+              <Camera size={13} style={{ verticalAlign: '-2px', marginRight: 4 }} />
+              {mode === 'camera' ? 'Kamera' : 'Symulator'}
+            </button>
+            <button
+              type="button"
+              id="tab-vision-diag"
+              className={`vision-tab ${activeTab === 'diagnostic' ? 'active' : ''}`}
+              onClick={() => {
+                setActiveTab('diagnostic');
+                setEditingSlot(null);
+              }}
+            >
+              <Eye size={13} style={{ verticalAlign: '-2px', marginRight: 4 }} />
+              Cień / CV
+            </button>
+            <button
+              type="button"
+              id="tab-vision-board"
+              className={`vision-tab ${activeTab === 'board' ? 'active' : ''}`}
+              onClick={() => setActiveTab('board')}
+            >
+              <Target size={13} style={{ verticalAlign: '-2px', marginRight: 4 }} />
+              Tarcza
+            </button>
+            <button
+              type="button"
+              id="tab-vision-keypad"
+              className={`vision-tab ${activeTab === 'keypad' ? 'active' : ''}`}
+              onClick={() => setActiveTab('keypad')}
+            >
+              <Grid3X3 size={13} style={{ verticalAlign: '-2px', marginRight: 4 }} />
+              Klawiatura
+            </button>
+          </div>
+
+          <div style={{ display: 'flex', gap: 5 }}>
+            {mode === 'camera' && (
+              <button
+                type="button"
+                className={`btn-icon ${acousticOn ? 'active' : ''}`}
+                title="Asysta mikrofonu (stuknięcie w tarczę)"
+                aria-label="Przełącz asystę mikrofonu"
+                onClick={handleToggleAcoustic}
+              >
+                {acousticOn ? <Mic size={15} /> : <MicOff size={15} />}
+              </button>
+            )}
+            {mode === 'camera' && hasTorch && (
+              <button
+                type="button"
+                className={`btn-icon ${torchOn ? 'active' : ''}`}
+                title="Latarka telefonu"
+                aria-label="Przełącz latarkę"
+                onClick={handleToggleTorch}
+              >
+                <Flashlight size={15} />
+              </button>
+            )}
+            <button
+              type="button"
+              id="btn-toggle-cv-drawer"
+              className={`btn-icon ${showCvDrawer ? 'active' : ''}`}
+              title="Ręczne strojenie detekcji"
+              aria-label="Otwórz ustawienia detekcji"
+              onClick={() => setShowCvDrawer((v) => !v)}
+            >
+              <Settings2 size={15} />
+            </button>
+          </div>
+        </div>
+
+        {cameraError ? (
+          <div style={{ padding: 16 }}>
+            <div className="alert-box">{cameraError}</div>
+          </div>
+        ) : (
+          <div className="vision-stage">
+            <canvas
+              ref={liveCanvasRef}
+              width={WARP_SIZE}
+              height={WARP_SIZE}
+              className="vision-canvas"
+              onClick={handleLiveCanvasClick}
+              style={{
+                display: activeTab === 'live' ? 'block' : 'none',
+                cursor: mode === 'simulator' ? 'crosshair' : 'default',
+              }}
+            />
+
+            <canvas
+              ref={diagCanvasRef}
+              width={WARP_SIZE}
+              height={WARP_SIZE}
+              className="vision-canvas"
+              style={{ display: activeTab === 'diagnostic' ? 'block' : 'none' }}
+            />
+
+            {activeTab === 'board' && (
+              <InteractiveDartboard
+                markers={boardMarkers}
+                onPickScore={handlePickManualScore}
+                caption={
+                  editingSlot !== null
+                    ? `Dotknij właściwe pole na tarczy, aby poprawić Lotkę #${editingSlot + 1}`
+                    : 'Dotknij pole na tarczy, aby ręcznie dodać rzut lub skorygować wynik'
+                }
+              />
+            )}
+
+            {activeTab === 'keypad' && (
+              <DartKeypad
+                onPickScore={handlePickManualScore}
+                caption={
+                  editingSlot !== null
+                    ? `Wybierz właściwy wynik dla Lotki #${editingSlot + 1}`
+                    : 'Szybka klawiatura (jak w Dart Counter) — kliknij wynik lub popraw lotkę'
+                }
+              />
+            )}
+          </div>
+        )}
+
+        {activeTab === 'diagnostic' && (
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: 12,
+              padding: '7px 12px',
+              background: 'rgba(13, 16, 15, 0.85)',
+              borderTop: '1px solid var(--border-subtle)',
+              fontSize: '0.73rem',
+              color: 'var(--text-secondary)',
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <span className="chip-dot" style={{ background: '#4ca3dd' }} />
+              Odrzucony cień lampki
+            </span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <span className="chip-dot" style={{ background: '#2ee676' }} />
+              Wykryta lotka (4 kanały)
+            </span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <span className="chip-dot" style={{ background: '#ff6b61' }} />
+              Grot (paralaksa 3D + zwężenie)
+            </span>
+          </div>
+        )}
+
+        {/* Simulator Interactive Controls (with Side-Tripod Angle & Dart Variety!) */}
+        {mode === 'simulator' && (
+          <div className="sim-controls">
+            <div className="sim-hint">
+              <span>
+                <Crosshair size={14} style={{ verticalAlign: '-2px', marginRight: 6 }} />
+                Kliknij dowolne pole tarczy, aby rzucić lotkę 3D z boku + cień lampki!
+              </span>
+              <button
+                type="button"
+                id="btn-sim-pullout"
+                className="btn btn-brass btn-sm"
+                onClick={handleSimulatorPullout}
+              >
+                Wyjmij lotki
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {[
+                { label: 'Rzuć T20', pt: polarToCanonical(0, 103) },
+                { label: 'Rzuć BULL', pt: { x: WARP_CENTER, y: WARP_CENTER } },
+                { label: 'Rzuć D16', pt: polarToCanonical(234, 166) },
+                { label: 'Rzuć T19', pt: polarToCanonical(198, 103) },
+              ].map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={
+                    match.currentTurnDarts.length >= 3 ||
+                    match.turnBust ||
+                    Boolean(match.legWinnerId)
+                  }
+                  onClick={() => handleSimulatorThrowAt(preset.pt.x, preset.pt.y)}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="cal-sliders" style={{ padding: '10px 12px' }}>
+              <label className="slider-field">
+                <div className="slider-head">
+                  <span>Ustawienie statywu (kąt kamery)</span>
+                </div>
+                <select
+                  id="select-sim-tripod"
+                  className="select-input"
+                  value={simTripodId}
+                  onChange={(e) => setSimTripodId(e.target.value)}
+                >
+                  {SIM_TRIPOD_PRESETS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="slider-field">
+                <div className="slider-head">
+                  <span>Typ i kolor lotek</span>
+                </div>
+                <select
+                  id="select-sim-dart-style"
+                  className="select-input"
+                  value={simDartStyleId}
+                  onChange={(e) => setSimDartStyleId(e.target.value)}
+                >
+                  {DART_STYLE_PRESETS.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="slider-field">
+                <div className="slider-head">
+                  <span>Kąt bocznej lampki (cień)</span>
+                  <span className="mono">{simEnv.shadowAngleDeg}°</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={355}
+                  step={5}
+                  value={simEnv.shadowAngleDeg}
+                  onChange={(e) =>
+                    setSimEnv((s) => ({ ...s, shadowAngleDeg: parseInt(e.target.value, 10) }))
+                  }
+                />
+              </label>
+
+              <label className="slider-field">
+                <div className="slider-head">
+                  <span>Siła cienia lampki</span>
+                  <span className="mono">{Math.round(simEnv.shadowStrength * 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={0.65}
+                  step={0.05}
+                  value={simEnv.shadowStrength}
+                  onChange={(e) =>
+                    setSimEnv((s) => ({ ...s, shadowStrength: parseFloat(e.target.value) }))
+                  }
+                />
+              </label>
+
+              <label className="slider-field">
+                <div className="slider-head">
+                  <span>Jasność pokoju (słabe światło)</span>
+                  <span className="mono">{Math.round(simEnv.lightLevel * 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0.30}
+                  max={1.0}
+                  step={0.04}
+                  value={simEnv.lightLevel}
+                  onChange={(e) =>
+                    setSimEnv((s) => ({ ...s, lightLevel: parseFloat(e.target.value) }))
+                  }
+                />
+              </label>
+
+              <label className="slider-field">
+                <div className="slider-head">
+                  <span>Szum ISO kamery</span>
+                  <span className="mono">σ {simEnv.isoNoise.toFixed(1)}</span>
+                </div>
+                <input
+                  type="range"
+                  min={1}
+                  max={10}
+                  step={0.5}
+                  value={simEnv.isoNoise}
+                  onChange={(e) =>
+                    setSimEnv((s) => ({ ...s, isoNoise: parseFloat(e.target.value) }))
+                  }
+                />
+              </label>
+            </div>
+          </div>
+        )}
+
+        {/* Live CV Tuning Drawer */}
+        {showCvDrawer && (
+          <div className="cv-drawer">
+            <div className="section-label" style={{ marginBottom: 2 }}>
+              <span>
+                <SlidersHorizontal size={12} style={{ verticalAlign: '-1px', marginRight: 6 }} />
+                Strojenie ręczne CV (Cień & Słabe światło)
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setShowCvDrawer(false)}
+              >
+                Zamknij
+              </button>
+            </div>
+            <div className="cal-sliders" style={{ padding: '10px 12px' }}>
+              <label className="slider-field">
+                <div className="slider-head">
+                  <span>Siła odrzucania cienia</span>
+                  <span className="mono">{Math.round(cvConfig.shadowSuppression * 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0.6}
+                  max={1.5}
+                  step={0.05}
+                  value={cvConfig.shadowSuppression}
+                  onChange={(e) =>
+                    setCvConfig((c) => ({
+                      ...c,
+                      shadowSuppression: parseFloat(e.target.value),
+                    }))
+                  }
+                />
+              </label>
+              <label className="slider-field">
+                <div className="slider-head">
+                  <span>Czułość detekcji grotu</span>
+                  <span className="mono">{Math.round(cvConfig.sensitivity * 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0.7}
+                  max={1.35}
+                  step={0.05}
+                  value={cvConfig.sensitivity}
+                  onChange={(e) =>
+                    setCvConfig((c) => ({ ...c, sensitivity: parseFloat(e.target.value) }))
+                  }
+                />
+              </label>
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              <button type="button" className="btn btn-primary btn-sm" onClick={handleCalibrateConditions}>
+                <RefreshCw size={14} /> Auto-kalibracja warunków
+              </button>
+              {mode === 'camera' && (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={onRecalibrate}>
+                  <Crosshair size={14} /> Kalibracja 4 punktów tarczy
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Telemetry Status Bar */}
+        <div className="vision-status-bar">
+          <span className="status-badge">
+            <span
+              className={`status-dot ${
+                telemetry.state === 'MOTION' || telemetry.state === 'STABILIZING'
+                  ? 'motion'
+                  : telemetry.state === 'WAIT_PULLOUT'
+                  ? 'pullout'
+                  : telemetry.lighting.isLowLight
+                  ? 'lowlight'
+                  : ''
+              }`}
+            />
+            {stateBadgeText[telemetry.state]}
+          </span>
+
+          <div className="telemetry-row">
+            <span className="telemetry-chip">
+              Światło: <strong>{telemetry.lighting.statusLabel}</strong>
+            </span>
+            <span className="telemetry-chip shadow">
+              Odrzucony cień: <strong>{telemetry.lastShadowPixelsRejected} px</strong>
+            </span>
+            {telemetry.perspectiveSkew > 0.03 && (
+              <span className="telemetry-chip">
+                Kąt 3D: <strong>Aktywny</strong>
+              </span>
+            )}
+            {telemetry.lastConfidence > 0 && (
+              <span className="telemetry-chip">
+                Pewność: <strong>{Math.round(telemetry.lastConfidence * 100)}%</strong>
+              </span>
+            )}
+          </div>
+        </div>
+
+        {lastBanner && (
+          <div
+            style={{
+              padding: '8px 12px',
+              borderTop: '1px solid var(--border-subtle)',
+              fontSize: '0.79rem',
+              color: 'var(--text-primary)',
+              background: 'rgba(214, 165, 92, 0.08)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 8,
+            }}
+          >
+            <span>{lastBanner}</span>
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ padding: 2 }}
+              onClick={() => setLastBanner(null)}
+              aria-label="Zamknij komunikat"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
+      </section>
+
+      {/* Match Stats / Winner Modal */}
+      {(showStatsModal || Boolean(match.matchWinnerId)) && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Statystyki meczu"
+        >
+          <div className="modal-card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <Trophy size={22} color="#d6a55c" />
+                <div>
+                  <h2 style={{ fontSize: '1.2rem' }}>
+                    {match.matchWinnerId
+                      ? `Wygrywa ${
+                          match.players.find((p) => p.id === match.matchWinnerId)?.name ?? ''
+                        }!`
+                      : 'Statystyki meczu'}
+                  </h2>
+                  <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                    {match.settings.startScore} ·{' '}
+                    {match.settings.outRule === 'double_out' ? 'Double Out' : 'Straight Out'} · Leg{' '}
+                    {match.legNumber}
+                  </div>
+                </div>
+              </div>
+              {!match.matchWinnerId && (
+                <button
+                  type="button"
+                  className="btn-icon"
+                  onClick={() => setShowStatsModal(false)}
+                  aria-label="Zamknij"
+                >
+                  <X size={16} />
+                </button>
+              )}
+            </div>
+
+            <table className="stats-table tabular">
+              <thead>
+                <tr>
+                  <th>Gracz</th>
+                  <th>Legi</th>
+                  <th>Zostało</th>
+                  <th>Śr. 3-lot</th>
+                  <th>Max</th>
+                  <th>100+</th>
+                  <th>180</th>
+                </tr>
+              </thead>
+              <tbody>
+                {match.players.map((p) => (
+                  <tr key={p.id}>
+                    <td>
+                      <span
+                        className="chip-dot"
+                        style={{
+                          backgroundColor: p.color,
+                          display: 'inline-block',
+                          marginRight: 6,
+                        }}
+                      />
+                      <strong>{p.name}</strong>
+                    </td>
+                    <td>{p.legsWon}</td>
+                    <td>{p.remaining}</td>
+                    <td className="mono">{computeThreeDartAverage(p).toFixed(1)}</td>
+                    <td className="mono">{p.highestVisit}</td>
+                    <td>{p.tons + p.ton40s + p.ton80s}</td>
+                    <td>{p.ton80s}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 4 }}>
+              {!match.matchWinnerId && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setShowStatsModal(false)}
+                >
+                  Wróć do gry
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-brass"
+                onClick={() => {
+                  setShowStatsModal(false);
+                  onRematch();
+                }}
+              >
+                <RotateCcw size={15} /> Rewanż
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => {
+                  setShowStatsModal(false);
+                  onExitToLobby();
+                }}
+              >
+                Nowy mecz
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </main>
+  );
+};
