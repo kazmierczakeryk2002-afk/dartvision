@@ -1,0 +1,2 @@
+# Place your trained DeepDarts/YOLO ONNX model here as `deepdarts.onnx`
+# See docs/MODEL_TRAINING.md for training and export instructions (opset=12, imgsz=640).

@@ -65,6 +65,8 @@ export class DartVisionTracker {
   private settleFrames: Float32Array[] = [];
   private lastBeforeRef: Float32Array | null = null;
   private lastSettledRGB: Float32Array | null = null;
+  private deferEval = false;
+  private pendingEval: { frames: Float32Array[]; settledRGB: Float32Array; nowMs: number } | null = null;
 
   private stacker = new FrameStacker();
   private calmFramesCount = 0;
@@ -266,6 +268,17 @@ export class DartVisionTracker {
     };
   }
 
+  setDeferEvaluation(defer: boolean): void {
+    this.deferEval = defer;
+    if (!defer) this.pendingEval = null;
+  }
+
+  consumePendingEvaluation(): { frames: Float32Array[]; settledRGB: Float32Array; nowMs: number } | null {
+    const p = this.pendingEval;
+    this.pendingEval = null;
+    return p;
+  }
+
   /**
    * Process one canonical 440x440 RGB frame from the live camera or simulator.
    */
@@ -392,7 +405,11 @@ export class DartVisionTracker {
           const framesCopy = this.settleFrames;
           this.settleFrames = [];
           this.config.stackedFrames = targetStack;
-          this.evaluateMultiFrameSettled(framesCopy, settledRGB, nowMs);
+          if (this.deferEval) {
+            this.pendingEval = { frames: framesCopy, settledRGB, nowMs };
+          } else {
+            this.evaluateMultiFrameSettled(framesCopy, settledRGB, nowMs);
+          }
         }
       }
     }

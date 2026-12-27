@@ -1,7 +1,8 @@
 import { WARP_SIZE } from './boardGeometry';
 import { type BeforeAfterSnapshot, DartVisionTracker, type TrackerTelemetry } from './dartTracker';
+import type { BackendPreference, BackendStatus } from './detectorBackend';
 import { warpFrameToCanonicalRGB } from './homography';
-import type { RoomLightingMetrics, DetectionConfig } from './shadowInvariant';
+import type { DetectionConfig, RoomLightingMetrics } from './shadowInvariant';
 import type { DartDetection } from './tipLocator';
 import type {
   WorkerConfigurePayload,
@@ -16,12 +17,14 @@ export interface VisionWorkerCallbacks {
   onTelemetry?: (telemetry: TrackerTelemetry) => void;
   onPreviewFrame?: (previewRGBA: Uint8ClampedArray) => void;
   onDiagnosticRGBA?: (diagRGBA: Uint8ClampedArray) => void;
+  onBackendStatus?: (status: BackendStatus) => void;
 }
 
 /**
  * Main-thread client for visionWorker.ts with:
  *  - Drop-oldest frame policy (never builds a laggy backlog during rapid throws).
  *  - Automatic synchronous fallback when Worker is unavailable or errors out.
+ *  - Hybrid ONNX/Heuristic backend control messages.
  */
 export class VisionWorkerClient {
   private worker: Worker | null = null;
@@ -80,6 +83,14 @@ export class VisionWorkerClient {
         this.callbacks.onTelemetry?.(tel);
       },
     });
+    this.callbacks.onBackendStatus?.({
+      preference: 'auto',
+      activeBackend: 'heuristic',
+      onnxReady: false,
+      provider: null,
+      modelName: null,
+      statusText: 'Tryb awaryjny bez Workera — aktywna Heurystyka High-Res',
+    });
   }
 
   private handleWorkerMessage(msg: WorkerOutboundMessage): void {
@@ -111,6 +122,9 @@ export class VisionWorkerClient {
         break;
       case 'diagnosticRGBA':
         this.callbacks.onDiagnosticRGBA?.(new Uint8ClampedArray(msg.diagRGBA));
+        break;
+      case 'backendStatus':
+        this.callbacks.onBackendStatus?.(msg.status);
         break;
       case 'beforeAfterSnapshot': {
         const resolver = this.snapshotResolvers.get(msg.requestId);
@@ -160,6 +174,27 @@ export class VisionWorkerClient {
       if (typeof payload.acousticArmed === 'boolean') {
         this.fallbackTracker.setAcousticArmed(payload.acousticArmed);
       }
+    }
+  }
+
+  setBackendPreference(preference: BackendPreference): void {
+    if (this.worker) {
+      this.worker.postMessage({ type: 'setBackendPreference', preference });
+    }
+  }
+
+  loadOnnxModel(name: string, buffer: ArrayBuffer): void {
+    if (!this.worker) return;
+    const copy = buffer.slice(0);
+    // Compute absolute URL to ./ort/ relative to current document (works with GitHub Pages /dartvision/)
+    const wasmBasePath =
+      typeof window !== 'undefined' ? new URL('./ort/', window.location.href).href : './ort/';
+    this.worker.postMessage({ type: 'loadOnnxModel', name, buffer: copy, wasmBasePath }, [copy]);
+  }
+
+  unloadOnnxModel(): void {
+    if (this.worker) {
+      this.worker.postMessage({ type: 'unloadOnnxModel' });
     }
   }
 

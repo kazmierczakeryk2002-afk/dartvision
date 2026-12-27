@@ -22,7 +22,17 @@ import {
 } from './homography';
 import { MultiFrameVoter } from './multiFrameVoter';
 import {
+  DART_TIP_CLASS_ID,
+  DEEPDARTS_INPUT_SIZE,
+  decodeYoloOutput,
+  fuseOnnxTipsWithDiffMask,
+  mapBoxCenterToCanonical,
+  nmsBoxes,
+  preprocessRgbToNchw640,
+} from './detectorBackend';
+import {
   DEFAULT_DETECTION_CONFIG,
+  type ForegroundAnalysis,
   FrameStacker,
   analyzeDartDifference,
 } from './shadowInvariant';
@@ -736,4 +746,144 @@ describe('Pro Accuracy v2 — Stage 1 (High-Res ROI, MultiFrameVoter, Wire Proxi
     expect(p4.wireDistanceMm).toBeGreaterThan(15);
   });
 });
+
+describe('Pro Accuracy v2 — Stage 2 (ONNX DeepDarts/YOLO Pre/Post-Processing & Hybrid Fusion)', () => {
+  it('preprocesses RGB to NCHW 640x640 with exact letterbox inverse mapping', () => {
+    const srcW = 440;
+    const srcH = 440;
+    const rgb = new Float32Array(srcW * srcH * 3);
+    // Solid bright pixel at T20 in canonical 440x440
+    const t20 = polarToCanonical(0, 103);
+    const tx = Math.round(t20.x);
+    const ty = Math.round(t20.y);
+    rgb[(ty * srcW + tx) * 3] = 255;
+    rgb[(ty * srcW + tx) * 3 + 1] = 128;
+    rgb[(ty * srcW + tx) * 3 + 2] = 0;
+
+    const { tensor, meta } = preprocessRgbToNchw640(rgb, srcW, srcH);
+    expect(tensor.length).toBe(3 * DEEPDARTS_INPUT_SIZE * DEEPDARTS_INPUT_SIZE);
+    expect(meta.scale).toBeCloseTo(DEEPDARTS_INPUT_SIZE / WARP_SIZE, 5);
+
+    // Check normalized range [0..1]
+    for (let i = 0; i < 1000; i++) {
+      expect(tensor[i]).toBeGreaterThanOrEqual(0);
+      expect(tensor[i]).toBeLessThanOrEqual(1);
+    }
+
+    // Check inverse mapping recovers original canonical coordinate within < 0.01 px
+    const box = {
+      cx: tx * meta.scale + meta.padX,
+      cy: ty * meta.scale + meta.padY,
+      w: 16,
+      h: 16,
+      confidence: 0.9,
+      classId: DART_TIP_CLASS_ID,
+    };
+    const recovered = mapBoxCenterToCanonical(box, meta);
+    expect(Math.hypot(recovered.x - tx, recovered.y - ty)).toBeLessThan(0.01);
+
+    // Also test non-square letterboxing (e.g., 640x480)
+    const rectRgb = new Float32Array(640 * 480 * 3);
+    const rectRes = preprocessRgbToNchw640(rectRgb, 640, 480);
+    expect(rectRes.meta.padY).toBe(80);
+    expect(rectRes.meta.padX).toBe(0);
+  });
+
+  it('decodes YOLOv8/11 [1, 9, N] and transposed [1, N, 9] tensors and applies class-aware NMS', () => {
+    const N = 4;
+    const C = 5;
+    const data = new Float32Array((4 + C) * N);
+    // Anchor 0: strong dart_tip at (320, 170)
+    data[0 * N + 0] = 320;
+    data[1 * N + 0] = 170;
+    data[2 * N + 0] = 20;
+    data[3 * N + 0] = 20;
+    data[(4 + DART_TIP_CLASS_ID) * N + 0] = 0.91;
+
+    // Anchor 1: overlapping duplicate dart_tip at (322, 171) -> should be suppressed by NMS
+    data[0 * N + 1] = 322;
+    data[1 * N + 1] = 171;
+    data[2 * N + 1] = 20;
+    data[3 * N + 1] = 20;
+    data[(4 + DART_TIP_CLASS_ID) * N + 1] = 0.72;
+
+    // Anchor 2: distinct dart_tip at (200, 300) -> should be kept
+    data[0 * N + 2] = 200;
+    data[1 * N + 2] = 300;
+    data[2 * N + 2] = 18;
+    data[3 * N + 2] = 18;
+    data[(4 + DART_TIP_CLASS_ID) * N + 2] = 0.84;
+
+    // Anchor 3: calibration corner class 0 at same spot as anchor 0 -> kept because different class
+    data[0 * N + 3] = 320;
+    data[1 * N + 3] = 170;
+    data[2 * N + 3] = 20;
+    data[3 * N + 3] = 20;
+    data[(4 + 0) * N + 3] = 0.88;
+
+    const decoded = decodeYoloOutput(data, [1, 4 + C, N], 0.25, C);
+    expect(decoded.length).toBe(4);
+    const afterNms = nmsBoxes(decoded, 0.45);
+    expect(afterNms.length).toBe(3);
+    expect(afterNms.filter((b) => b.classId === DART_TIP_CLASS_ID).length).toBe(2);
+
+    // Transposed layout [1, N, 4+C]
+    const transposed = new Float32Array(N * (4 + C));
+    for (let i = 0; i < N; i++) {
+      for (let k = 0; k < 4 + C; k++) {
+        transposed[i * (4 + C) + k] = data[k * N + i];
+      }
+    }
+    const decodedT = decodeYoloOutput(transposed, [1, N, 4 + C], 0.25, C);
+    expect(decodedT.length).toBe(4);
+  });
+
+  it('fuses ONNX dart_tip predictions with diff mask to reject already-scored old darts', () => {
+    const t20 = polarToCanonical(0, 103);
+    const d16 = polarToCanonical(234, 166);
+    const scale = DEEPDARTS_INPUT_SIZE / WARP_SIZE;
+    const meta = { scale, padX: 0, padY: 0, srcW: WARP_SIZE, srcH: WARP_SIZE };
+
+    const conf = new Float32Array(WARP_SIZE * WARP_SIZE);
+    // Only T20 has active diff-mask pixels (NEW dart); D16 has 0 (OLD dart already in currentStepRef)
+    for (let dy = -6; dy <= 6; dy++) {
+      for (let dx = -3; dx <= 3; dx++) {
+        const x = Math.round(t20.x) + dx;
+        const y = Math.round(t20.y) + dy;
+        conf[y * WARP_SIZE + x] = 0.85;
+      }
+    }
+
+    const fakeAnalysis: ForegroundAnalysis = {
+      confidence: conf,
+      shadowMask: new Uint8Array(WARP_SIZE * WARP_SIZE),
+      gradInnovation: new Float32Array(WARP_SIZE * WARP_SIZE),
+      nccDissimilarity: new Float32Array(WARP_SIZE * WARP_SIZE),
+      refLuma: new Float32Array(WARP_SIZE * WARP_SIZE),
+      lumaDiff: new Float32Array(WARP_SIZE * WARP_SIZE),
+      alphaMap: new Float32Array(WARP_SIZE * WARP_SIZE),
+      shadowPixelsRejected: 42,
+      exposureGain: [1, 1, 1],
+      meanLuma: 110,
+      boardSimilarity: 0.96,
+      shiftApplied: { dx: 0, dy: 0 },
+    };
+
+    const boxes = [
+      { cx: t20.x * scale, cy: t20.y * scale, w: 14, h: 14, confidence: 0.92, classId: DART_TIP_CLASS_ID },
+      { cx: d16.x * scale, cy: d16.y * scale, w: 14, h: 14, confidence: 0.95, classId: DART_TIP_CLASS_ID },
+      { cx: 320, cy: 100, w: 20, h: 20, confidence: 0.99, classId: 0 }, // cal_top, ignored
+    ];
+
+    const fused = fuseOnnxTipsWithDiffMask(boxes, meta, fakeAnalysis, {
+      ringScale: 1.0,
+      maxDarts: 3,
+    });
+    expect(fused.length).toBe(1);
+    expect(fused[0].score.label).toBe('T20');
+    expect(fused[0].backend).toBe('onnx');
+    expect(fused[0].wireDistanceMm).toBeCloseTo(4.0, 1);
+  });
+});
+
 

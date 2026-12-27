@@ -3,6 +3,7 @@ import {
   BarChart3,
   Camera,
   CheckCircle2,
+  Cpu,
   Crosshair,
   Eye,
   Flashlight,
@@ -15,8 +16,10 @@ import {
   SkipForward,
   SlidersHorizontal,
   Target,
+  Trash2,
   Trophy,
   Undo2,
+  Upload,
   Volume2,
   VolumeX,
   X,
@@ -49,6 +52,12 @@ import {
   unlockCameraSettings,
   type CameraSession,
 } from '../utils/camera';
+import {
+  deleteUserOnnxModel,
+  fetchBundledOnnxModel,
+  loadUserOnnxModel,
+  saveUserOnnxModel,
+} from '../utils/modelStore';
 import { AcousticImpactAssist } from '../vision/acousticAssist';
 import {
   BOARD_MM,
@@ -59,6 +68,7 @@ import {
   polarToCanonical,
 } from '../vision/boardGeometry';
 import { DartVisionTracker, type TrackerTelemetry } from '../vision/dartTracker';
+import type { BackendPreference, BackendStatus } from '../vision/detectorBackend';
 import {
   type BoardCalibration,
   type HomographyBundle,
@@ -257,6 +267,17 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
   const [correctedSlots, setCorrectedSlots] = useState<Record<number, boolean>>({});
   const [cameraLockStatus, setCameraLockStatus] = useState<CameraLockStatus | null>(null);
   const [actualCamRes, setActualCamRes] = useState<string>('');
+  const [backendPref, setBackendPref] = useState<BackendPreference>('auto');
+  const [backendStatus, setBackendStatus] = useState<BackendStatus>({
+    preference: 'auto',
+    activeBackend: 'heuristic',
+    onnxReady: false,
+    provider: null,
+    modelName: null,
+    statusText: 'ONNX: brak pliku modelu — aktywna Heurystyka High-Res',
+  });
+  const [customModelSaved, setCustomModelSaved] = useState(false);
+  const onnxInputRef = useRef<HTMLInputElement | null>(null);
   const [lastBanner, setLastBanner] = useState<string | null>(null);
 
   // Simulator state (supports true 3D side-tripod angles & all 7 dart colors/shapes!)
@@ -564,9 +585,27 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
         onDiagnosticRGBA: (diagRGBA) => {
           paintDiagnosticRef.current(diagRGBA, turnDetectionsRef.current);
         },
+        onBackendStatus: (st) => {
+          setBackendStatus(st);
+        },
       });
       client.configure({ autoPullout: matchRef.current.settings.autoNextOnPullout });
       workerClientRef.current = client;
+
+      // Auto-load user-uploaded ONNX model from IndexedDB, or optional bundled ./models/deepdarts.onnx
+      void (async () => {
+        const stored = await loadUserOnnxModel();
+        if (stored && workerClientRef.current === client) {
+          setCustomModelSaved(true);
+          client.loadOnnxModel(stored.name, stored.buffer);
+          return;
+        }
+        const bundled = await fetchBundledOnnxModel('./models/deepdarts.onnx');
+        if (bundled && workerClientRef.current === client) {
+          client.loadOnnxModel(bundled.name, bundled.buffer);
+        }
+      })();
+
       return () => {
         client.dispose();
         workerClientRef.current = null;
@@ -1527,6 +1566,14 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
                   Do drutu: <strong>{telemetry.lastWireDistanceMm.toFixed(1)} mm</strong>
                 </span>
               )}
+              <span className="telemetry-chip">
+                Silnik:{' '}
+                <strong>
+                  {backendStatus.onnxReady
+                    ? `ONNX (${backendStatus.provider === 'webgpu' ? 'WebGPU' : 'WASM'})`
+                    : 'Heurystyka'}
+                </strong>
+              </span>
             </div>
           </div>
         )}
@@ -1754,6 +1801,81 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
                   }
                 />
               </label>
+
+              {/* Hybrid AI Backend Selector + Offline ONNX Upload */}
+              <div className="slider-field" style={{ paddingTop: 6, borderTop: '1px solid var(--border-subtle)' }}>
+                <div className="slider-head">
+                  <span>
+                    <Cpu size={12} style={{ verticalAlign: '-1px', marginRight: 5 }} />
+                    Silnik detekcji grotu
+                  </span>
+                  <span className="mono" style={{ fontSize: '0.72rem', color: backendStatus.onnxReady ? '#5be095' : 'var(--text-secondary)' }}>
+                    {backendStatus.onnxReady ? (backendStatus.provider === 'webgpu' ? 'WebGPU' : 'WASM') : 'Heurystyka'}
+                  </span>
+                </div>
+                <select
+                  id="select-cv-backend"
+                  className="select-input"
+                  value={backendPref}
+                  onChange={(e) => {
+                    const next = e.target.value as BackendPreference;
+                    setBackendPref(next);
+                    workerClientRef.current?.setBackendPreference(next);
+                  }}
+                >
+                  <option value="auto">Auto (ONNX + Heurystyka High-Res)</option>
+                  <option value="heuristic">Heurystyka High-Res (1080p)</option>
+                  <option value="onnx">ONNX DeepDarts / YOLO</option>
+                </select>
+                <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', marginTop: 3 }}>
+                  {backendStatus.statusText}
+                </div>
+                <input
+                  ref={onnxInputRef}
+                  type="file"
+                  accept=".onnx"
+                  style={{ display: 'none' }}
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file) return;
+                    const buffer = await file.arrayBuffer();
+                    if (buffer.byteLength <= 1024) {
+                      setLastBanner('Plik .onnx jest pusty lub uszkodzony.');
+                      return;
+                    }
+                    await saveUserOnnxModel(file.name, buffer);
+                    setCustomModelSaved(true);
+                    workerClientRef.current?.loadOnnxModel(file.name, buffer);
+                    setLastBanner(`Wgrano model ${file.name} (zapisany offline w IndexedDB).`);
+                  }}
+                />
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                  <button
+                    type="button"
+                    id="btn-upload-onnx"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => onnxInputRef.current?.click()}
+                  >
+                    <Upload size={13} /> Wgraj model .onnx
+                  </button>
+                  {customModelSaved && (
+                    <button
+                      type="button"
+                      id="btn-delete-onnx"
+                      className="btn btn-ghost btn-sm"
+                      onClick={async () => {
+                        await deleteUserOnnxModel();
+                        setCustomModelSaved(false);
+                        workerClientRef.current?.unloadOnnxModel();
+                        setLastBanner('Usunięto własny model ONNX — przywrócono Heurystykę High-Res.');
+                      }}
+                    >
+                      <Trash2 size={13} /> Usuń model
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
               <button type="button" className="btn btn-primary btn-sm" onClick={handleCalibrateConditions}>
