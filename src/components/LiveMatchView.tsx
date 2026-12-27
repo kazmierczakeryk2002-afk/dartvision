@@ -342,14 +342,17 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
         : '';
 
       if (res.event === 'match_won') {
+        trackerRef.current?.syncWithTurnState(res.nextState.currentTurnDarts.length, true, false);
         playTone('win');
         speakPolish(`Koniec meczu! Wygrywa ${winnerName}!`, voiceModeRef.current !== 'off');
         setLastBanner(`Mecz wygrany przez ${winnerName}!`);
       } else if (res.event === 'leg_won') {
+        trackerRef.current?.syncWithTurnState(res.nextState.currentTurnDarts.length, true, false);
         playTone('win');
         speakPolish(`Checkout! Leg dla ${winnerName}!`, voiceModeRef.current !== 'off');
         setLastBanner(`Leg wygrany przez ${winnerName}!`);
       } else if (res.event === 'bust') {
+        trackerRef.current?.syncWithTurnState(res.nextState.currentTurnDarts.length, true, false);
         playTone('bust');
         speakPolish(
           `Fura! ${nextActive.name}, nadal zostało ${nextActive.remaining}.`,
@@ -357,6 +360,13 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
         );
         setLastBanner(`FURA! Wynik przywrócony do ${nextActive.remaining}.`);
       } else {
+        if (source === 'manual') {
+          trackerRef.current?.syncWithTurnState(
+            res.nextState.currentTurnDarts.length,
+            dartsInTurn >= 3,
+            false
+          );
+        }
         if (score.ring === 'INNER_BULL' || score.ring === 'OUTER_BULL') playTone('bull');
         else if (score.multiplier === 3) playTone('treble');
         else playTone('hit');
@@ -455,16 +465,20 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
         setTurnDetections([]);
         if (matchRef.current.settings.autoNextOnPullout && !matchRef.current.matchWinnerId) {
           const prev = matchRef.current;
-          if (prev.currentTurnDarts.length > 0 || prev.legWinnerId) {
-            const next = advanceToNextPlayer(prev);
+          if (prev.currentTurnDarts.length > 0 || prev.turnBust || prev.legWinnerId) {
+            const next = prev.legWinnerId ? startNextLeg(prev) : advanceToNextPlayer(prev);
             matchRef.current = next;
             onMatchChangeRef.current(() => next);
             const nextP = next.players[next.currentPlayerIndex];
             if (nextP) {
               announceNextPlayerTurn(nextP.name, nextP.remaining, voiceModeRef.current);
+              setLastBanner(`Wyjęto lotki — teraz rzuca ${nextP.name} (${nextP.remaining})`);
+            } else {
+              setLastBanner('Wyjęto lotki — zmiana gracza!');
             }
+          } else {
+            setLastBanner('Tarcza czysta — gotowy na rzut.');
           }
-          setLastBanner('Wyjęto lotki — automatyczna zmiana gracza!');
         } else {
           setLastBanner('Wykryto wyjęcie lotek — tarcza czysta.');
         }
@@ -512,11 +526,12 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
         await attachStreamToVideo(videoRef.current, cameraSession.stream);
       }
       if (cancelled) return;
-      trackerRef.current?.startReferenceCapture(12);
+      trackerRef.current?.startReferenceCapture(10);
 
       const grabW = 640;
       const processFrame = () => {
         if (cancelled) return;
+        const t0 = performance.now();
         const video = videoRef.current;
         const tracker = trackerRef.current;
         if (video && video.readyState >= 2 && tracker && calibration) {
@@ -548,15 +563,17 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
                 bundle.canonicalToSrc,
                 warpBufferRef.current
               );
-              tracker.processCanonicalFrame(warped, performance.now());
+              tracker.processCanonicalFrame(warped, t0);
               paintCanonicalLive(warped, turnDetectionsRef.current);
             }
           }
         }
-        loopTimer = window.setTimeout(processFrame, 66);
+        // Adaptive ~30fps pacing (33ms target) so fast throwing tempos settle in ~0.3s
+        const elapsed = performance.now() - t0;
+        loopTimer = window.setTimeout(processFrame, Math.max(14, 33 - elapsed));
       };
 
-      loopTimer = window.setTimeout(processFrame, 120);
+      loopTimer = window.setTimeout(processFrame, 80);
     };
 
     void start();
@@ -777,12 +794,17 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     const next = undoLastAction(matchRef.current);
     matchRef.current = next;
     onMatchChange(() => next);
-    if (turnDetectionsRef.current.length > 0) {
-      const trimmed = turnDetectionsRef.current.slice(0, -1);
+    if (turnDetectionsRef.current.length > next.currentTurnDarts.length) {
+      const trimmed = turnDetectionsRef.current.slice(0, next.currentTurnDarts.length);
       turnDetectionsRef.current = trimmed;
       setTurnDetections(trimmed);
     }
-    setLastBanner('Cofnięto ostatni rzut.');
+    trackerRef.current?.syncWithTurnState(
+      next.currentTurnDarts.length,
+      next.turnBust || Boolean(next.legWinnerId),
+      mode === 'camera'
+    );
+    setLastBanner('Cofnięto ostatni rzut — gotowy do dalszej gry.');
   };
 
   const handlePickManualScore = (score: DartScoreResult) => {
@@ -808,10 +830,10 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
 
   const stateBadgeText: Record<TrackerTelemetry['state'], string> = {
     NEEDS_REFERENCE: 'Oczekiwanie na kalibrację',
-    CALIBRATING_REF: 'Kalibracja warunków (12 kl.)...',
+    CALIBRATING_REF: 'Kalibracja tarczy...',
     IDLE_READY: 'Gotowy na rzut',
     MOTION: 'Wykryto ruch...',
-    STABILIZING: 'Analiza grotu (stacking)...',
+    STABILIZING: 'Analiza rzutu...',
     WAIT_PULLOUT: 'Wyjmij lotki z tarczy',
   };
 

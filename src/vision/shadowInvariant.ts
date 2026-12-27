@@ -2,13 +2,32 @@ import { BOARD_MM, WARP_CENTER, WARP_SIZE } from './boardGeometry';
 
 const N_PIXELS = WARP_SIZE * WARP_SIZE;
 
-// Precomputed radial mask: scoring area + slight margin for protruding flights (r <= 212 mm)
+// Precomputed radial masks:
+// - BOARD_ROI_MASK: scoring area + margin for protruding flights (r <= 212 mm)
+// - SCORING_ROI_MASK: official scoring area + narrow 4mm outer double margin (r <= 174 mm)
 const BOARD_ROI_MASK = new Uint8Array(N_PIXELS);
+export const SCORING_ROI_MASK = new Uint8Array(N_PIXELS);
 // Peripheral ring mask used to estimate tripod stability & global exposure gain
 const EXPOSURE_SAMPLE_INDICES: number[] = [];
+// Coarse grid inside scoring zone for fast sub-pixel board vibration alignment
+const ALIGN_SAMPLE_COORDS: Int16Array = (() => {
+  const coords: number[] = [];
+  const maxR2 = 166 * 166;
+  for (let y = 16; y < WARP_SIZE - 16; y += 8) {
+    const dy = y - WARP_CENTER;
+    for (let x = 16; x < WARP_SIZE - 16; x += 8) {
+      const dx = x - WARP_CENTER;
+      if (dx * dx + dy * dy <= maxR2) {
+        coords.push(x, y);
+      }
+    }
+  }
+  return new Int16Array(coords);
+})();
 
 (() => {
-  const maxR2 = 218 * 218;
+  const maxR2 = 216 * 216;
+  const scoringR2 = 174 * 174;
   for (let y = 0; y < WARP_SIZE; y++) {
     const dy = y - WARP_CENTER;
     for (let x = 0; x < WARP_SIZE; x++) {
@@ -17,6 +36,9 @@ const EXPOSURE_SAMPLE_INDICES: number[] = [];
       const idx = y * WARP_SIZE + x;
       if (r2 <= maxR2) {
         BOARD_ROI_MASK[idx] = 1;
+        if (r2 <= scoringR2) {
+          SCORING_ROI_MASK[idx] = 1;
+        }
         // Subsample every 4th pixel inside the board for fast robust exposure statistics
         if ((x & 3) === 0 && (y & 3) === 0 && r2 <= BOARD_MM.DOUBLE_OUTER_R * BOARD_MM.DOUBLE_OUTER_R) {
           EXPOSURE_SAMPLE_INDICES.push(idx);
@@ -61,6 +83,7 @@ export const DEFAULT_DETECTION_CONFIG: DetectionConfig = {
 /**
  * Automatically derive optimal CV detection parameters for the room's
  * measured lighting, side-lamp brightness gradient, and high-ISO noise floor.
+ * Tuned for snappy multi-tempo dart play (~100-200ms settle at 30fps).
  */
 export function buildAutoCalibratedConfig(
   metrics: RoomLightingMetrics
@@ -70,10 +93,10 @@ export function buildAutoCalibratedConfig(
   const strongSideLamp = metrics.sideGradientRatio > 1.28;
 
   return {
-    sensitivity: veryDark ? 1.15 : lowLight ? 1.08 : 1.0,
-    shadowSuppression: strongSideLamp ? 1.2 : lowLight ? 1.1 : 1.0,
+    sensitivity: veryDark ? 1.12 : lowLight ? 1.06 : 1.0,
+    shadowSuppression: strongSideLamp ? 1.22 : lowLight ? 1.12 : 1.02,
     noiseSigma: metrics.noiseSigma,
-    stackedFrames: veryDark ? 12 : lowLight ? 10 : 6,
+    stackedFrames: veryDark ? 6 : lowLight ? 5 : 3,
     lowLightMode: lowLight || veryDark,
   };
 }
@@ -93,6 +116,10 @@ export interface ForegroundAnalysis {
   exposureGain: [number, number, number];
   /** Mean frame luma (for low-light telemetry) */
   meanLuma: number;
+  /** Fraction (0..1) of scoring-zone samples matching refRGB after alignment & local illumination norm */
+  boardSimilarity: number;
+  /** Sub-pixel board/tripod micro-shift compensated before differencing */
+  shiftApplied: { dx: number; dy: number };
 }
 
 /**
@@ -192,7 +219,7 @@ export class FrameStacker {
     }
 
     const lampNote = sideGradientRatio > 1.28 ? ' + boczne światło (wzmocniony filtr cienia)' : '';
-    const stackNote = meanLuma < 42 ? ' · stacking 12 kl.' : isLowLight ? ' · stacking 10 kl.' : ' · stacking 6 kl.';
+    const stackNote = meanLuma < 42 ? ' · stacking 6 kl.' : isLowLight ? ' · stacking 5 kl.' : ' · stacking 3 kl.';
     const recommendedProfile = `${statusLabel}${lampNote}${stackNote}`;
 
     return {
@@ -415,20 +442,157 @@ function computeSmoothedLuma(rgb: Float32Array, applySmooth: boolean): Float32Ar
 }
 
 /**
+ * Fast trimmed-Huber ±2px sub-pixel translation alignment.
+ * Eliminates 0.3–2.5px OSB wall impact vibration & tripod micro-bump shifts that
+ * otherwise light up spider wires and outer surround logos (GOAT / EVERSCORE).
+ * Capping per-sample error at 24 makes alignment completely immune to newly landed darts!
+ */
+export function alignFrameToRef(
+  currRGB: Float32Array,
+  refRGB: Float32Array
+): { aligned: Float32Array; dx: number; dy: number } {
+  const W = WARP_SIZE;
+  const nPts = ALIGN_SAMPLE_COORDS.length >> 1;
+
+  // Quick global gain ratio so exposure breathing doesn't skew alignment error
+  let sumRef = 0;
+  let sumCur = 0;
+  for (let k = 0; k < nPts; k++) {
+    const x = ALIGN_SAMPLE_COORDS[k * 2];
+    const y = ALIGN_SAMPLE_COORDS[k * 2 + 1];
+    const i = (y * W + x) * 3;
+    sumRef += refRGB[i] + refRGB[i + 1] + refRGB[i + 2];
+    sumCur += currRGB[i] + currRGB[i + 1] + currRGB[i + 2];
+  }
+  const gain = sumCur > 100 ? Math.max(0.55, Math.min(1.85, sumRef / sumCur)) : 1.0;
+
+  const evalShift = (sdx: number, sdy: number): number => {
+    let err = 0;
+    for (let k = 0; k < nPts; k++) {
+      const x = ALIGN_SAMPLE_COORDS[k * 2];
+      const y = ALIGN_SAMPLE_COORDS[k * 2 + 1];
+      const ri = (y * W + x) * 3;
+      const ci = ((y + sdy) * W + (x + sdx)) * 3;
+      const rL = 0.299 * refRGB[ri] + 0.587 * refRGB[ri + 1] + 0.114 * refRGB[ri + 2];
+      const cL = (0.299 * currRGB[ci] + 0.587 * currRGB[ci + 1] + 0.114 * currRGB[ci + 2]) * gain;
+      const d = Math.abs(cL - rL);
+      // Huber cap at 24 so a dart covering ~3% of samples cannot pull the global board shift
+      err += d < 24 ? d : 24;
+    }
+    return err / Math.max(1, nPts);
+  };
+
+  const grid = new Float32Array(25);
+  let bestDx = 0;
+  let bestDy = 0;
+  let bestErr = Infinity;
+  let zeroErr = Infinity;
+
+  for (let dy = -2; dy <= 2; dy++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      const e = evalShift(dx, dy);
+      grid[(dy + 2) * 5 + (dx + 2)] = e;
+      if (dx === 0 && dy === 0) zeroErr = e;
+      if (e < bestErr) {
+        bestErr = e;
+        bestDx = dx;
+        bestDy = dy;
+      }
+    }
+  }
+
+  // Quadratic parabolic sub-pixel refinement around (bestDx, bestDy)
+  let subDx = bestDx;
+  let subDy = bestDy;
+  if (bestDx > -2 && bestDx < 2) {
+    const eL = grid[(bestDy + 2) * 5 + (bestDx + 1)];
+    const eC = grid[(bestDy + 2) * 5 + (bestDx + 2)];
+    const eR = grid[(bestDy + 2) * 5 + (bestDx + 3)];
+    const denom = eL - 2 * eC + eR;
+    if (denom > 1e-4) {
+      subDx += Math.max(-0.5, Math.min(0.5, (0.5 * (eL - eR)) / denom));
+    }
+  }
+  if (bestDy > -2 && bestDy < 2) {
+    const eT = grid[(bestDy + 1) * 5 + (bestDx + 2)];
+    const eC = grid[(bestDy + 2) * 5 + (bestDx + 2)];
+    const eB = grid[(bestDy + 3) * 5 + (bestDx + 2)];
+    const denom = eT - 2 * eC + eB;
+    if (denom > 1e-4) {
+      subDy += Math.max(-0.5, Math.min(0.5, (0.5 * (eT - eB)) / denom));
+    }
+  }
+
+  // Skip resampling when board did not shift (preserves full sharpness on stationary frames)
+  const shiftMag = Math.hypot(subDx, subDy);
+  if (shiftMag < 0.14 || (bestDx === 0 && bestDy === 0 && shiftMag < 0.22 && bestErr >= zeroErr * 0.985)) {
+    return { aligned: currRGB, dx: 0, dy: 0 };
+  }
+  if (bestDx !== 0 || bestDy !== 0) {
+    if (bestErr > zeroErr * 0.965) {
+      return { aligned: currRGB, dx: 0, dy: 0 };
+    }
+  }
+
+  // Bilinear shift currRGB by (+subDx, +subDy) so curr(x+subDx, y+subDy) aligns to ref(x, y)
+  const aligned = new Float32Array(currRGB.length);
+  for (let y = 0; y < W; y++) {
+    const sy = Math.max(0, Math.min(W - 1.001, y + subDy));
+    const y0 = Math.floor(sy);
+    const y1 = Math.min(W - 1, y0 + 1);
+    const wy = sy - y0;
+    const iwy = 1 - wy;
+    const rowOut = y * W;
+    const row0 = y0 * W;
+    const row1 = y1 * W;
+
+    for (let x = 0; x < W; x++) {
+      const sx = Math.max(0, Math.min(W - 1.001, x + subDx));
+      const x0 = Math.floor(sx);
+      const x1 = Math.min(W - 1, x0 + 1);
+      const wx = sx - x0;
+      const iwx = 1 - wx;
+
+      const w00 = iwx * iwy;
+      const w10 = wx * iwy;
+      const w01 = iwx * wy;
+      const w11 = wx * wy;
+
+      const i00 = (row0 + x0) * 3;
+      const i10 = (row0 + x1) * 3;
+      const i01 = (row1 + x0) * 3;
+      const i11 = (row1 + x1) * 3;
+      const dst = (rowOut + x) * 3;
+
+      aligned[dst] = currRGB[i00] * w00 + currRGB[i10] * w10 + currRGB[i01] * w01 + currRGB[i11] * w11;
+      aligned[dst + 1] =
+        currRGB[i00 + 1] * w00 + currRGB[i10 + 1] * w10 + currRGB[i01 + 1] * w01 + currRGB[i11 + 1] * w11;
+      aligned[dst + 2] =
+        currRGB[i00 + 2] * w00 + currRGB[i10 + 2] * w10 + currRGB[i01 + 2] * w01 + currRGB[i11 + 2] * w11;
+    }
+  }
+
+  return { aligned, dx: subDx, dy: subDy };
+}
+
+/**
  * Multi-System Shadow-Invariant & Low-Light Dart Foreground Detector.
  *
- * Combines 4 complementary physical cues:
- *  1. Horprasert Brightness Ratio (alpha) & Chromaticity Distortion (CD)
+ * Combines 5 complementary physical layers:
+ *  0. Fast Huber-trimmed ±2px sub-pixel registration (eliminates wall/tripod impact vibration)
+ *  1. Local 8x8 block-wise illumination/AWB normalization + Horprasert alpha & chromaticity distortion
  *  2. Local 5x5 Normalized Cross-Correlation (NCC) — strictly invariant to linear shadows (a*I + b)
  *  3. Brightness-Normalized Sobel Gradient Innovation — cancels multiplicative shadow attenuation
- *  4. Non-Shadow Positive Luminance / Specular Highlight & Chromaticity Shift Boost
+ *     with static outer-surround logo (GOAT / EVERSCORE) vibration suppression
+ *  4. Non-Shadow Positive Luminance / Specular Highlight & Deep Opaque Black Occlusion Boost
  */
 export function analyzeDartDifference(
   currRGBRaw: Float32Array,
   refRGB: Float32Array,
   config: DetectionConfig = DEFAULT_DETECTION_CONFIG
 ): ForegroundAnalysis {
-  const { normalized: currRGB, gains, meanLuma } = normalizeExposureToRef(currRGBRaw, refRGB);
+  const { aligned: currAligned, dx: shiftDx, dy: shiftDy } = alignFrameToRef(currRGBRaw, refRGB);
+  const { normalized: currRGB, gains, meanLuma } = normalizeExposureToRef(currAligned, refRGB);
 
   // Smooth gently in low light / high ISO noise
   const heavyLowLight = config.lowLightMode && (meanLuma < 75 || config.noiseSigma > 5.0);
@@ -443,7 +607,7 @@ export function analyzeDartDifference(
 
   // Post-stacking difference noise: luma noise is ~0.67x of per-channel RGB noise,
   // and diff of two N-frame stacks has sqrt(2/N) factor -> effective channel diff sigma:
-  const stackN = Math.max(1, config.stackedFrames ?? 6);
+  const stackN = Math.max(1, config.stackedFrames ?? 4);
   const channelSigma = config.noiseSigma * 1.48;
   const sigmaDiff = Math.max(2.0, channelSigma * Math.sqrt(2 / stackN));
   const lumaScale = Math.max(0.55, Math.min(1.15, meanLuma / 105));
@@ -490,6 +654,19 @@ export function analyzeDartDifference(
     chromaDistMap[p] = Math.sqrt(dr * dr + dg * dg + db * db);
     lumaDiffMap[p] = curL[p] - refL[p];
   }
+
+  // Board-level structural similarity over scoring circle (used for bulletproof pullout detection)
+  const simLumaTol = Math.max(12, sigmaDiff * 3.4);
+  const simCdTol = Math.max(13, sigmaDiff * 3.5);
+  let simMatches = 0;
+  for (let s = 0; s < EXPOSURE_SAMPLE_INDICES.length; s++) {
+    const p = EXPOSURE_SAMPLE_INDICES[s];
+    if (Math.abs(lumaDiffMap[p]) <= simLumaTol && chromaDistMap[p] <= simCdTol) {
+      simMatches++;
+    }
+  }
+  const boardSimilarity =
+    EXPOSURE_SAMPLE_INDICES.length > 0 ? simMatches / EXPOSURE_SAMPLE_INDICES.length : 1;
 
   // Cue 2: Fast 5x5 local Normalized Cross-Correlation (NCC) using sliding sums
   // Invariant to ANY local linear shadow/lighting change: I_curr = a * I_ref + b!
@@ -565,6 +742,7 @@ export function analyzeDartDifference(
 
       const gxR = -rTL + rTR - 2 * rL + 2 * rR - rBL + rBR;
       const gyR = -rTL - 2 * rT - rTR + rBL + 2 * rB + rBR;
+      const refGrad = Math.hypot(gxR, gyR) * 0.25;
 
       const cTL = curL[p - W - 1], cT = curL[p - W], cTR = curL[p - W + 1];
       const cL = curL[p - 1], cR = curL[p + 1];
@@ -580,7 +758,11 @@ export function analyzeDartDifference(
       const gInnov = Math.hypot(dGx, dGy) * 0.25;
       gradInnovation[p] = gInnov;
 
+      const inScoringZone = SCORING_ROI_MASK[p] === 1;
       const nccD = nccDissimilarity[p];
+      const localGradThresh = inScoringZone
+        ? gradThreshold + Math.min(7.5, refGrad * 0.12)
+        : gradThreshold + Math.min(24.0, refGrad * 0.48);
 
       // --- CAST SHADOW & PENUMBRA CLASSIFIER ---
       // Physics of a side-lamp cast shadow (both umbra interior AND soft penumbra edge):
@@ -591,7 +773,7 @@ export function analyzeDartDifference(
       const isDarkened = alpha >= 0.24 && alpha <= 0.95 && dL < -(2.5 * lumaScale + sigmaDiff * 0.85);
       const chromaPreserved = cd < cdThreshold * (1.35 * shadowStr);
       const penumbraSoftEdge =
-        nccD < 0.48 * shadowStr && gInnov < gradThreshold * (1.85 * shadowStr);
+        nccD < 0.48 * shadowStr && gInnov < localGradThresh * (1.85 * shadowStr);
 
       if (isDarkened && chromaPreserved && penumbraSoftEdge) {
         shadowMask[p] = 1;
@@ -600,9 +782,21 @@ export function analyzeDartDifference(
         continue;
       }
 
+      // Static high-contrast surround logo/wire vibration suppression (r > 174mm, e.g. GOAT / EVERSCORE):
+      // White printed lettering on matte black surround has huge refGrad (>20). Sub-pixel tripod vibration
+      // lights up those static letter edges without any real dart; suppress them while preserving flights
+      // protruding over the low-gradient matte black surround!
+      if (!inScoringZone && refGrad > 20 && absDL < refGrad * 0.62 && cd < cdThreshold * 1.45) {
+        confidence[p] = 0;
+        continue;
+      }
+
       // --- 4-CUE FOREGROUND CONFIDENCE FUSION ---
       const cdScore = Math.max(0, Math.min(1, (cd - cdThreshold * 0.65) / (cdThreshold * 1.35)));
-      const gradScore = Math.max(0, Math.min(1, (gInnov - gradThreshold * 0.62) / (gradThreshold * 1.42)));
+      const gradScore = Math.max(
+        0,
+        Math.min(1, (gInnov - localGradThresh * 0.62) / (localGradThresh * 1.42))
+      );
       const nccScore = Math.max(0, Math.min(1, (nccD - 0.17 / sens) / 0.35));
 
       // Non-shadow brightening score (steel tip / white-silver dart / bright flight over dark sisal)
@@ -614,7 +808,11 @@ export function analyzeDartDifference(
       // Deep opaque occlusion (matte-black stealth darts, black shafts/flights over cream/red/green sisal!)
       // Even without chromatic shift, an opaque black object drops alpha < 0.26 with sharp edges or texture loss.
       let deepOcclusionScore = 0;
-      if (alpha < 0.28 && refL[p] > 28 * lumaScale && (gInnov > gradThreshold * 0.52 || nccD > 0.20 || alpha < 0.19)) {
+      if (
+        alpha < 0.28 &&
+        refL[p] > 28 * lumaScale &&
+        (gInnov > localGradThresh * 0.52 || nccD > 0.20 || alpha < 0.19)
+      ) {
         deepOcclusionScore = Math.max(0, Math.min(1, (0.30 - alpha) / 0.16)) * 0.92;
       }
 
@@ -638,6 +836,12 @@ export function analyzeDartDifference(
         }
       }
 
+      // Outer surround outside double ring is weighted slightly lower so stray surround specks
+      // cannot dominate over real darts inside the scoring circle
+      if (!inScoringZone) {
+        fused *= 0.82;
+      }
+
       confidence[p] = Math.max(0, Math.min(1, fused));
     }
   }
@@ -650,6 +854,8 @@ export function analyzeDartDifference(
     shadowPixelsRejected,
     exposureGain: gains,
     meanLuma,
+    boardSimilarity,
+    shiftApplied: { dx: shiftDx, dy: shiftDy },
   };
 }
 

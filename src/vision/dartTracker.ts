@@ -5,12 +5,13 @@ import {
   type ForegroundAnalysis,
   FrameStacker,
   type RoomLightingMetrics,
+  SCORING_ROI_MASK,
   analyzeDartDifference,
   buildAutoCalibratedConfig,
   computeMotionEnergy,
   renderDiagnosticOverlay,
 } from './shadowInvariant';
-import { type DartDetection, locateDartTip } from './tipLocator';
+import { type DartDetection, locateDartsInFrame } from './tipLocator';
 
 export type TrackerState =
   | 'NEEDS_REFERENCE'
@@ -43,6 +44,8 @@ const N_PIXELS = WARP_SIZE * WARP_SIZE;
 
 /**
  * Stateful real-time multi-dart tracker for a tripod-mounted phone camera.
+ * Supports slow, normal, and rapid-fire throwing tempos (including 2-3 darts arriving
+ * in the same settle window) and reliable automatic dart-pullout detection.
  */
 export class DartVisionTracker {
   private state: TrackerState = 'NEEDS_REFERENCE';
@@ -53,7 +56,10 @@ export class DartVisionTracker {
   private stacker = new FrameStacker();
   private calmFramesCount = 0;
   private motionFramesCount = 0;
+  private waitPulloutCalmTicks = 0;
+  private hadLargeMotion = false;
   private dartCountOnBoard = 0;
+  private turnLockedComplete = false;
   private lastDartTimestamp = 0;
   private lastAcousticImpactAt = 0;
   private acousticArmed = false;
@@ -65,7 +71,7 @@ export class DartVisionTracker {
     sideGradientRatio: 1.05,
     qualityScore: 85,
     statusLabel: 'Dobre',
-    recommendedProfile: 'Dobre · stacking 6 kl.',
+    recommendedProfile: 'Dobre · stacking 3 kl.',
   };
 
   private lastShadowPixelsRejected = 0;
@@ -111,7 +117,7 @@ export class DartVisionTracker {
   /** Called by AcousticImpactDetector when a sharp sisal thud is heard */
   notifyAcousticImpact(): void {
     this.lastAcousticImpactAt = performance.now();
-    if (this.state === 'IDLE_READY' && this.dartCountOnBoard < 3) {
+    if (this.state === 'IDLE_READY' && !this.turnLockedComplete && this.dartCountOnBoard < 3) {
       this.state = 'MOTION';
       this.motionFramesCount = 1;
       this.calmFramesCount = 0;
@@ -119,11 +125,14 @@ export class DartVisionTracker {
   }
 
   /** Capture a fresh stacked empty-board reference & auto-tune CV for current room lighting/shadows */
-  startReferenceCapture(frames = 12): void {
+  startReferenceCapture(frames = 10): void {
     this.stacker.reset();
-    this.refTargetFrames = Math.max(6, frames);
+    this.refTargetFrames = Math.max(5, frames);
     this.state = 'CALIBRATING_REF';
     this.dartCountOnBoard = 0;
+    this.turnLockedComplete = false;
+    this.hadLargeMotion = false;
+    this.waitPulloutCalmTicks = 0;
     this.calmFramesCount = 0;
     this.motionFramesCount = 0;
   }
@@ -134,6 +143,9 @@ export class DartVisionTracker {
     this.currentStepRef = new Float32Array(refRGB);
     this.prevLiveFrame = new Float32Array(refRGB);
     this.dartCountOnBoard = 0;
+    this.turnLockedComplete = false;
+    this.hadLargeMotion = false;
+    this.waitPulloutCalmTicks = 0;
     this.state = 'IDLE_READY';
     if (metrics) {
       this.lighting = metrics;
@@ -142,9 +154,57 @@ export class DartVisionTracker {
     this.callbacks.onReferenceCaptured(this.lighting, { ...this.config });
   }
 
-  /** Reset turn state (e.g. player tapped Next Player / Undo / Clear) */
+  /**
+   * Synchronize tracker state with the match scoreboard (called on Undo, Manual Edit, Bust, Leg Won).
+   * Prevents the tracker from ever getting stuck in WAIT_PULLOUT when darts were undone or cleared!
+   */
+  syncWithTurnState(
+    dartsInTurn: number,
+    turnComplete: boolean,
+    adoptLiveAsRef = false
+  ): void {
+    this.dartCountOnBoard = Math.max(0, Math.min(3, dartsInTurn));
+    this.turnLockedComplete = turnComplete;
+    this.calmFramesCount = 0;
+    this.motionFramesCount = 0;
+    this.waitPulloutCalmTicks = 0;
+    this.stacker.reset();
+
+    if (this.state === 'NEEDS_REFERENCE' || this.state === 'CALIBRATING_REF') {
+      return;
+    }
+
+    if (adoptLiveAsRef && this.prevLiveFrame) {
+      this.currentStepRef = new Float32Array(this.prevLiveFrame);
+      if (this.dartCountOnBoard === 0) {
+        this.emptyBoardRef = new Float32Array(this.prevLiveFrame);
+        this.hadLargeMotion = false;
+      }
+    } else if (this.dartCountOnBoard === 0 && this.emptyBoardRef) {
+      this.currentStepRef = new Float32Array(this.emptyBoardRef);
+      this.hadLargeMotion = false;
+    }
+
+    if (turnComplete || this.dartCountOnBoard >= 3) {
+      this.state = 'WAIT_PULLOUT';
+    } else if (this.emptyBoardRef) {
+      this.state = 'IDLE_READY';
+    } else {
+      this.state = 'NEEDS_REFERENCE';
+    }
+    this.emitTelemetry(0, performance.now());
+  }
+
+  /** Reset turn state (e.g. player tapped Next Player / Clear) */
   resetForNextTurn(recaptureIfAvailable = false): void {
     this.dartCountOnBoard = 0;
+    this.turnLockedComplete = false;
+    this.hadLargeMotion = false;
+    this.waitPulloutCalmTicks = 0;
+    this.calmFramesCount = 0;
+    this.motionFramesCount = 0;
+    this.stacker.reset();
+
     if (recaptureIfAvailable) {
       this.startReferenceCapture();
       return;
@@ -155,6 +215,7 @@ export class DartVisionTracker {
     } else {
       this.state = 'NEEDS_REFERENCE';
     }
+    this.emitTelemetry(0, performance.now());
   }
 
   getState(): TrackerState {
@@ -208,24 +269,42 @@ export class DartVisionTracker {
     if (!this.prevLiveFrame) this.prevLiveFrame = new Float32Array(currRGB.length);
     this.prevLiveFrame.set(currRGB);
 
-    const motionThresh = Math.max(3.2, this.lighting.noiseSigma * 0.85);
-    const calmThresh = Math.max(2.2, this.lighting.noiseSigma * 0.60);
+    const motionThresh = Math.max(3.1, this.lighting.noiseSigma * 0.85);
+    const calmThresh = Math.max(2.3, this.lighting.noiseSigma * 0.65);
     const isMoving = motion.meanAbsDiff > motionThresh || motion.changedFraction > 0.022;
 
-    // 3. State transitions (with anti-deadlock watchdog & continuous AWB drift tracking)
+    // Track large hand/arm occlusion when darts are on the board (strong signal of dart pullout)
+    if ((this.dartCountOnBoard > 0 || this.turnLockedComplete) && motion.changedFraction > 0.085) {
+      this.hadLargeMotion = true;
+    }
+
+    // 3. Fast Multi-Tempo State Transitions
     if (this.state === 'IDLE_READY' || this.state === 'WAIT_PULLOUT') {
       if (isMoving) {
         this.state = 'MOTION';
         this.motionFramesCount = 1;
         this.calmFramesCount = 0;
+        this.waitPulloutCalmTicks = 0;
         this.stacker.reset();
       } else {
+        // Periodic empty-board verification while waiting for pullout:
+        // guarantees we NEVER remain stuck on "Wyjmij lotki" even if pullout motion was slow or missed!
+        if (this.state === 'WAIT_PULLOUT' && this.autoPulloutEnabled) {
+          this.waitPulloutCalmTicks++;
+          if (this.waitPulloutCalmTicks >= 18) {
+            this.waitPulloutCalmTicks = 0;
+            if (this.checkPulloutOnly(currRGB, nowMs)) {
+              return;
+            }
+          }
+        }
+
         // Gentle EMA ambient adaptation when completely calm:
         // tracks iPhone AWB color shifts & slow room lighting changes without erasing stuck darts!
         const alpha = 0.012;
         const invAlpha = 1 - alpha;
         const len = this.currentStepRef.length;
-        if (this.dartCountOnBoard === 0) {
+        if (this.dartCountOnBoard === 0 && !this.turnLockedComplete) {
           for (let i = 0; i < len; i++) {
             const v = this.emptyBoardRef[i] * invAlpha + currRGB[i] * alpha;
             this.emptyBoardRef[i] = v;
@@ -241,30 +320,33 @@ export class DartVisionTracker {
       if (isMoving) {
         this.motionFramesCount++;
         this.calmFramesCount = 0;
-        // Anti-deadlock watchdog: if subtle camera shimmer keeps firing for >25 frames (~1.8s)
-        // without heavy occlusion (hand in front of board), force stabilization so we NEVER freeze!
-        if (this.motionFramesCount > 25 && motion.changedFraction < 0.14) {
+        // Anti-deadlock watchdog: if subtle camera shimmer keeps firing for >18 frames (~0.6s)
+        // without heavy occlusion (hand in front of board), force stabilization so fast throws never stall!
+        if (this.motionFramesCount > 18 && motion.changedFraction < 0.14) {
           this.state = 'STABILIZING';
           this.stacker.reset();
           this.stacker.addFrame(currRGB);
         }
       } else if (motion.meanAbsDiff <= calmThresh) {
         this.calmFramesCount++;
-        if (this.calmFramesCount >= 4) {
+        // Snappy 2 calm frames (~66ms at 30fps) so rapid throwers never wait!
+        if (this.calmFramesCount >= 2) {
           this.state = 'STABILIZING';
           this.stacker.reset();
           this.stacker.addFrame(currRGB);
         }
       }
     } else if (this.state === 'STABILIZING') {
-      if (isMoving && motion.changedFraction > 0.04) {
+      if (isMoving && motion.changedFraction > 0.036) {
+        // Fast thrower launched the next dart mid-stacking! Re-enter MOTION cleanly;
+        // once settled, locateDartsInFrame() will score BOTH darts simultaneously!
         this.state = 'MOTION';
         this.motionFramesCount = 1;
         this.calmFramesCount = 0;
         this.stacker.reset();
       } else {
         this.stacker.addFrame(currRGB);
-        const targetStack = this.config.stackedFrames ?? (this.lighting.isLowLight ? 10 : 6);
+        const targetStack = this.config.stackedFrames ?? (this.lighting.isLowLight ? 5 : 3);
         if (this.stacker.frameCount >= targetStack) {
           const { rgb: settledRGB } = this.stacker.finalize();
           this.config.stackedFrames = targetStack;
@@ -277,87 +359,139 @@ export class DartVisionTracker {
   }
 
   /**
-   * Direct one-shot evaluation on a clean/stacked frame (also used by simulator & manual trigger).
+   * Check whether all darts have been removed from the board using sub-pixel aligned,
+   * locally normalized difference vs emptyBoardRef + zero dart-shaped blobs.
    */
-  evaluateSettledFrame(settledRGB: Float32Array, nowMs = performance.now()): DartDetection | null {
-    if (!this.emptyBoardRef || !this.currentStepRef) return null;
+  private checkPulloutOnly(settledRGB: Float32Array, nowMs: number): boolean {
+    if (!this.emptyBoardRef) return false;
+    const vsEmpty = analyzeDartDifference(settledRGB, this.emptyBoardRef, this.config);
 
-    // A. First check if darts were PULLED OUT (if there were darts on the board)
-    if (this.dartCountOnBoard > 0 && this.autoPulloutEnabled) {
-      const vsEmpty = analyzeDartDifference(settledRGB, this.emptyBoardRef, this.config);
-      let activePixels = 0;
-      for (let i = 0; i < vsEmpty.confidence.length; i++) {
-        if (vsEmpty.confidence[i] >= 0.36) activePixels++;
+    // Count active pixels strictly inside scoring circle (r <= 174mm) to ignore surround noise
+    let scoringActivePx = 0;
+    for (let i = 0; i < vsEmpty.confidence.length; i++) {
+      if (SCORING_ROI_MASK[i] && vsEmpty.confidence[i] >= 0.38) {
+        scoringActivePx++;
       }
-      const remainingDart =
-        activePixels >= 50
-          ? locateDartTip(vsEmpty, {
+    }
+
+    const remainingDarts =
+      scoringActivePx >= 48
+        ? locateDartsInFrame(
+            vsEmpty,
+            {
               ringScale: this.ringScale,
               parallaxDir: this.parallaxDir,
               perspectiveSkew: this.perspectiveSkew,
               confidenceThreshold: 0.38,
-            })
-          : null;
-      if (activePixels < 320 && remainingDart === null) {
-        this.dartCountOnBoard = 0;
-        this.currentStepRef = new Float32Array(settledRGB);
-        this.emptyBoardRef = new Float32Array(settledRGB);
-        this.state = 'IDLE_READY';
-        this.lastAnalysis = vsEmpty;
-        this.lastShadowPixelsRejected = vsEmpty.shadowPixelsRejected;
-        renderDiagnosticOverlay(settledRGB, vsEmpty, this.lastDiagnosticRGBA);
-        this.emitTelemetry(0, nowMs);
-        this.callbacks.onPulloutDetected();
+            },
+            3
+          )
+        : [];
+
+    const boardIsClean =
+      remainingDarts.length === 0 &&
+      (scoringActivePx < 480 ||
+        (this.hadLargeMotion && vsEmpty.boardSimilarity >= 0.84 && scoringActivePx < 1500) ||
+        (vsEmpty.boardSimilarity >= 0.91 && scoringActivePx < 1100));
+
+    if (boardIsClean) {
+      this.dartCountOnBoard = 0;
+      this.turnLockedComplete = false;
+      this.hadLargeMotion = false;
+      this.waitPulloutCalmTicks = 0;
+      this.currentStepRef = new Float32Array(settledRGB);
+      this.emptyBoardRef = new Float32Array(settledRGB);
+      this.state = 'IDLE_READY';
+      this.lastAnalysis = vsEmpty;
+      this.lastShadowPixelsRejected = vsEmpty.shadowPixelsRejected;
+      renderDiagnosticOverlay(settledRGB, vsEmpty, this.lastDiagnosticRGBA);
+      this.emitTelemetry(0, nowMs);
+      this.callbacks.onPulloutDetected();
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * Direct one-shot evaluation on a clean/stacked frame (also used by simulator & tests).
+   * Detects 1..3 darts simultaneously if a fast thrower landed multiple darts before settle!
+   */
+  evaluateSettledFrame(settledRGB: Float32Array, nowMs = performance.now()): DartDetection | null {
+    if (!this.emptyBoardRef || !this.currentStepRef) return null;
+
+    // A. First check if darts were PULLED OUT (whenever any darts are on the board or turn finished)
+    if ((this.dartCountOnBoard > 0 || this.turnLockedComplete) && this.autoPulloutEnabled) {
+      if (this.checkPulloutOnly(settledRGB, nowMs)) {
         return null;
       }
     }
 
-    if (this.dartCountOnBoard >= 3) {
+    if (this.turnLockedComplete || this.dartCountOnBoard >= 3) {
       this.state = 'WAIT_PULLOUT';
+      this.waitPulloutCalmTicks = 0;
       this.emitTelemetry(0, nowMs);
       return null;
     }
 
-    if (nowMs - this.lastDartTimestamp < 420) {
+    if (nowMs - this.lastDartTimestamp < 150) {
       this.state = this.dartCountOnBoard >= 3 ? 'WAIT_PULLOUT' : 'IDLE_READY';
       this.emitTelemetry(0, nowMs);
       return null;
     }
 
-    // B. Run 4-channel shadow-invariant analysis against currentStepRef (previous board state!)
+    // B. Run 5-layer aligned shadow-invariant analysis against currentStepRef (previous board state!)
     const analysis = analyzeDartDifference(settledRGB, this.currentStepRef, this.config);
     this.lastAnalysis = analysis;
     this.lastShadowPixelsRejected = analysis.shadowPixelsRejected;
     renderDiagnosticOverlay(settledRGB, analysis, this.lastDiagnosticRGBA);
 
-    const recentAcoustic = this.acousticArmed && nowMs - this.lastAcousticImpactAt < 2200;
+    const recentAcoustic = this.acousticArmed && nowMs - this.lastAcousticImpactAt < 1800;
     const confThresh = recentAcoustic ? 0.34 : 0.38;
+    const slotsLeft = Math.max(1, 3 - this.dartCountOnBoard);
 
-    const detection = locateDartTip(analysis, {
-      ringScale: this.ringScale,
-      parallaxDir: this.parallaxDir,
-      perspectiveSkew: this.perspectiveSkew,
-      confidenceThreshold: confThresh,
-    });
+    const detections = locateDartsInFrame(
+      analysis,
+      {
+        ringScale: this.ringScale,
+        parallaxDir: this.parallaxDir,
+        perspectiveSkew: this.perspectiveSkew,
+        confidenceThreshold: confThresh,
+      },
+      slotsLeft
+    );
 
-    if (detection) {
-      this.dartCountOnBoard++;
+    if (detections.length > 0) {
       this.lastDartTimestamp = nowMs;
-      this.lastConfidence = detection.confidence;
       this.currentStepRef = new Float32Array(settledRGB);
-      this.state = this.dartCountOnBoard >= 3 ? 'WAIT_PULLOUT' : 'IDLE_READY';
+
+      for (let i = 0; i < detections.length; i++) {
+        if (this.turnLockedComplete || this.dartCountOnBoard >= 3) break;
+        const det = detections[i];
+        this.dartCountOnBoard++;
+        this.lastConfidence = det.confidence;
+        this.state = this.dartCountOnBoard >= 3 ? 'WAIT_PULLOUT' : 'IDLE_READY';
+        this.callbacks.onDartDetected(det, this.lastDiagnosticRGBA);
+      }
+
+      if (this.turnLockedComplete || this.dartCountOnBoard >= 3) {
+        this.state = 'WAIT_PULLOUT';
+        this.waitPulloutCalmTicks = 0;
+      } else {
+        this.state = 'IDLE_READY';
+      }
+
       this.emitTelemetry(0, nowMs);
-      this.callbacks.onDartDetected(detection, this.lastDiagnosticRGBA);
-      return detection;
+      return detections[0];
     }
 
     // No valid dart found! If it was a room light change / shadow shift / AWB jump with no dart,
     // smoothly adapt currentStepRef so the camera immediately recovers for the next real throw!
     let changedPx = 0;
     for (let i = 0; i < analysis.confidence.length; i++) {
-      if (analysis.confidence[i] >= 0.34) changedPx++;
+      if (SCORING_ROI_MASK[i] && analysis.confidence[i] >= 0.34) changedPx++;
     }
-    if (changedPx < 240 || changedPx > 14000) {
+    if (changedPx < 280 || changedPx > 14000) {
       for (let i = 0; i < this.currentStepRef.length; i++) {
         this.currentStepRef[i] = this.currentStepRef[i] * 0.4 + settledRGB[i] * 0.6;
         if (this.dartCountOnBoard === 0) {
@@ -366,7 +500,7 @@ export class DartVisionTracker {
       }
     }
 
-    this.state = this.dartCountOnBoard >= 3 ? 'WAIT_PULLOUT' : 'IDLE_READY';
+    this.state = this.turnLockedComplete || this.dartCountOnBoard >= 3 ? 'WAIT_PULLOUT' : 'IDLE_READY';
     this.emitTelemetry(0, nowMs);
     return null;
   }

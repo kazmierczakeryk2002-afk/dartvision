@@ -31,6 +31,8 @@ interface ComponentStats {
   minY: number;
   maxY: number;
   elongation: number;
+  axisUx: number;
+  axisUy: number;
 }
 
 /**
@@ -102,7 +104,7 @@ function buildCleanBinaryMask(
 
 /**
  * Connected component labeling (8-connectivity) over the cleaned dart mask,
- * returning physically plausible dart candidates.
+ * returning physically plausible dart candidates and fragments.
  */
 function extractComponents(
   mask: Uint8Array,
@@ -169,12 +171,12 @@ function extractComponents(
       const bw = maxX - minX + 1;
       const bh = maxY - minY + 1;
       const diag = Math.hypot(bw, bh);
-      if (diag < 4) continue;
+      if (diag < 4 || diag > 195) continue;
 
       const meanX = sx / wSum;
       const meanY = sy / wSum;
 
-      // Compute elongation via eigenvalues of 2x2 covariance
+      // Compute elongation & principal axis via eigenvalues of 2x2 covariance
       let cxx = 0, cyy = 0, cxy = 0;
       for (let i = 0; i < pixels.length; i++) {
         const idx = pixels[i];
@@ -193,6 +195,7 @@ function extractComponents(
       const l1 = trace * 0.5 + Math.sqrt(det);
       const l2 = Math.max(0.5, trace * 0.5 - Math.sqrt(det));
       const elongation = Math.sqrt(l1 / l2);
+      const ang = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
 
       components.push({
         pixels,
@@ -204,6 +207,8 @@ function extractComponents(
         minY,
         maxY,
         elongation,
+        axisUx: Math.cos(ang),
+        axisUy: Math.sin(ang),
       });
     }
   }
@@ -212,142 +217,167 @@ function extractComponents(
 }
 
 /**
- * Merge closely adjacent fragments along the same dart (e.g. if a matte black shaft
- * over a black segment splits the dart into Flight + Barrel + Steel Tip, especially
- * at steep side-tripod angles).
+ * Group connected components into 1..maxDarts distinct physical dart clusters.
+ *
+ * Key safety invariants vs naive merging:
+ *  - Only merges satellite fragments that are COLLINEAR with the seed dart's axis/parallax!
+ *  - NEVER chains fragments beyond a physical dart's max projected length (176 mm diagonal)!
+ *  - NEVER merges two large independent dart bodies thrown quickly in the same frame!
  */
-function mergeDartFragments(
+function clusterDartComponents(
   components: ComponentStats[],
-  parallaxDir?: Point2D | null
-): ComponentStats | null {
-  if (components.length === 0) return null;
+  parallaxDir: Point2D | null | undefined,
+  maxClusters: number
+): ComponentStats[] {
+  if (components.length === 0 || maxClusters <= 0) return [];
 
-  // Score each component by weightSum * elongation bonus (darts are dense & elongated)
-  components.sort(
+  // Score components by density * elongation bonus (darts are solid & elongated)
+  const sorted = [...components].sort(
     (a, b) =>
       b.weightSum * Math.min(3.0, 0.7 + b.elongation * 0.35) -
       a.weightSum * Math.min(3.0, 0.7 + a.elongation * 0.35)
   );
 
-  const primary = components[0];
-  if (primary.pixels.length < 30) return null;
+  const used = new Uint8Array(sorted.length);
+  const clusters: ComponentStats[] = [];
 
-  const mergedPixels = [...primary.pixels];
-  let wSum = primary.weightSum;
-  let sx = primary.meanX * primary.weightSum;
-  let sy = primary.meanY * primary.weightSum;
-  let minX = primary.minX,
-    maxX = primary.maxX,
-    minY = primary.minY,
-    maxY = primary.maxY;
+  for (let s = 0; s < sorted.length && clusters.length < maxClusters; s++) {
+    if (used[s]) continue;
+    const seed = sorted[s];
+    if (seed.pixels.length < 28) continue;
 
-  // Iterative proximity merge (up to 3 passes so Flight -> Shaft -> Barrel -> Steel Tip chains reconnect!)
-  const used = new Uint8Array(components.length);
-  used[0] = 1;
-  for (let pass = 0; pass < 3; pass++) {
-    for (let i = 1; i < components.length; i++) {
-      if (used[i]) continue;
-      const c = components[i];
-      if (mergedPixels.length + c.pixels.length > 15500) continue;
-      const gapX = Math.max(0, Math.max(minX - c.maxX, c.minX - maxX));
-      const gapY = Math.max(0, Math.max(minY - c.maxY, c.minY - maxY));
-      const gap = Math.hypot(gapX, gapY);
+    used[s] = 1;
+    const mergedPixels = [...seed.pixels];
+    let wSum = seed.weightSum;
+    let sx = seed.meanX * seed.weightSum;
+    let sy = seed.meanY * seed.weightSum;
+    let minX = seed.minX,
+      maxX = seed.maxX,
+      minY = seed.minY,
+      maxY = seed.maxY;
 
-      // Allow slightly wider longitudinal gap (up to 38mm) when aligned along known side-tripod parallax axis
-      let alignedBonus = false;
-      if (parallaxDir && gap <= 38) {
-        const curMeanX = sx / wSum;
-        const curMeanY = sy / wSum;
-        const dx = c.meanX - curMeanX;
-        const dy = c.meanY - curMeanY;
-        const perp = Math.abs(-dx * parallaxDir.y + dy * parallaxDir.x);
-        if (perp <= 16) alignedBonus = true;
-      }
+    // Reference axis for collinearity check: seed's principal axis (or parallaxDir if foreshortened)
+    let refUx = seed.axisUx;
+    let refUy = seed.axisUy;
+    if (seed.elongation < 1.55 && parallaxDir) {
+      refUx = parallaxDir.x;
+      refUy = parallaxDir.y;
+    }
 
-      if ((gap <= 28 || alignedBonus) && c.pixels.length >= 10) {
-        used[i] = 1;
-        for (let k = 0; k < c.pixels.length; k++) mergedPixels.push(c.pixels[k]);
-        wSum += c.weightSum;
-        sx += c.meanX * c.weightSum;
-        sy += c.meanY * c.weightSum;
-        minX = Math.min(minX, c.minX);
-        maxX = Math.max(maxX, c.maxX);
-        minY = Math.min(minY, c.minY);
-        maxY = Math.max(maxY, c.maxY);
+    // Up to 3 passes (strictly bounded by 176mm physical dart diagonal) to reconnect Flight -> Shaft -> Barrel -> Tip
+    for (let pass = 0; pass < 3; pass++) {
+      for (let i = 0; i < sorted.length; i++) {
+        if (used[i]) continue;
+        const c = sorted[i];
+        if (c.pixels.length < 10) continue;
+        if (mergedPixels.length + c.pixels.length > 14500) continue;
+
+        const gapX = Math.max(0, Math.max(minX - c.maxX, c.minX - maxX));
+        const gapY = Math.max(0, Math.max(minY - c.maxY, c.minY - maxY));
+        const gap = Math.hypot(gapX, gapY);
+        if (gap > 38) continue;
+
+        // Hard physical length cap: combined bounding box diagonal can NEVER exceed 176 mm!
+        const nextMinX = Math.min(minX, c.minX);
+        const nextMaxX = Math.max(maxX, c.maxX);
+        const nextMinY = Math.min(minY, c.minY);
+        const nextMaxY = Math.max(maxY, c.maxY);
+        const nextDiag = Math.hypot(nextMaxX - nextMinX + 1, nextMaxY - nextMinY + 1);
+        if (nextDiag > 176) continue;
+
+        let perpParallax = Infinity;
+        if (parallaxDir) {
+          const curMeanX = sx / wSum;
+          const curMeanY = sy / wSum;
+          const dx = c.meanX - curMeanX;
+          const dy = c.meanY - curMeanY;
+          perpParallax = Math.abs(-dx * parallaxDir.y + dy * parallaxDir.x);
+        }
+
+        // Protect against fusing 2 separate fast-thrown darts that landed near each other:
+        // Only treat two large bodies as separate darts in multi-dart mode AND when they are
+        // offset sideways from the parallax ray (or separated by > 24mm without parallax alignment).
+        // A single long dart split over a black shaft is collinear along parallaxDir (perpParallax <= 12mm)!
+        if (maxClusters > 1 && mergedPixels.length >= 340 && c.pixels.length >= 250) {
+          const isSideBySide = parallaxDir ? perpParallax > 12 : gap > 24;
+          if (isSideBySide) continue;
+        }
+
+        const alignedParallax = Boolean(parallaxDir) && gap <= 38 && perpParallax <= 16;
+
+        // Reconnect Flight -> Shaft -> Barrel -> Tip within 28mm (or 38mm along 3D parallax axis)
+        if (gap <= 28 || alignedParallax) {
+          used[i] = 1;
+          for (let k = 0; k < c.pixels.length; k++) mergedPixels.push(c.pixels[k]);
+          wSum += c.weightSum;
+          sx += c.meanX * c.weightSum;
+          sy += c.meanY * c.weightSum;
+          minX = nextMinX;
+          maxX = nextMaxX;
+          minY = nextMinY;
+          maxY = nextMaxY;
+        }
       }
     }
+
+    clusters.push({
+      pixels: mergedPixels,
+      weightSum: wSum,
+      meanX: sx / wSum,
+      meanY: sy / wSum,
+      minX,
+      maxX,
+      minY,
+      maxY,
+      elongation: seed.elongation,
+      axisUx: refUx,
+      axisUy: refUy,
+    });
   }
 
-  return {
-    pixels: mergedPixels,
-    weightSum: wSum,
-    meanX: sx / wSum,
-    meanY: sy / wSum,
-    minX,
-    maxX,
-    minY,
-    maxY,
-    elongation: primary.elongation,
-  };
+  return clusters;
+}
+
+export interface TipLocateOptions {
+  ringScale?: number;
+  parallaxDir?: Point2D | null;
+  perspectiveSkew?: number;
+  confidenceThreshold?: number;
 }
 
 /**
- * Pinpoint the exact steel tip entry point (sub-pixel) from the shadow-invariant
- * foreground analysis, using:
- *  1. Weighted PCA principal axis + Huber-IRLS barrel-half line refinement
- *  2. Cross-sectional width taper profile (narrow steel point vs wide flight vanes!)
- *  3. Board boundary & 3D side-tripod camera parallax disambiguation
- *  4. Sub-pixel tip anchor trace along the refined needle axis
+ * Analyze a single isolated dart cluster and pinpoint its exact sub-pixel steel tip
+ * using PCA + width taper + 3D parallax + contiguous forward tip tracing.
  */
-export function locateDartTip(
+function analyzeSingleDartCluster(
+  dart: ComponentStats,
   analysis: ForegroundAnalysis,
-  options: {
-    ringScale?: number;
-    parallaxDir?: Point2D | null;
-    perspectiveSkew?: number;
-    confidenceThreshold?: number;
-  } = {}
+  threshold: number,
+  options: TipLocateOptions
 ): DartDetection | null {
   const { confidence, gradInnovation, shadowPixelsRejected } = analysis;
-  const threshold = options.confidenceThreshold ?? 0.34;
   const ringScale = options.ringScale ?? 1.0;
+  const W = WARP_SIZE;
 
-  const binary = buildCleanBinaryMask(confidence, gradInnovation, threshold);
-
-  // Guard 1: Board-wide lighting/camera-bump guard!
-  // A single dart changes at most ~6.5% of the board (~12,500 px). If >14% of the board
-  // lit up simultaneously, it's a room light switch, passing person, or bumped tripod — NEVER a dart!
-  let totalBinaryPx = 0;
-  for (let i = 0; i < binary.length; i++) totalBinaryPx += binary[i];
-  if (totalBinaryPx < 48 || totalBinaryPx > 19500) return null;
-
-  const components = extractComponents(binary, confidence);
-  const dart = mergeDartFragments(components, options.parallaxDir);
-
-  if (!dart) return null;
-
-  // Guard 2: Spatial concentration guard!
-  // A real dart produces ONE localized object (capturing >= 50% of all changed pixels on the board).
-  // Diffuse AWB/flicker noise scatters pixels across the whole board (< 40% concentration) -> REJECT!
-  const concentration = dart.pixels.length / Math.max(1, totalBinaryPx);
-  if (concentration < 0.48) return null;
-
-  // Guard 3: Minimum core sharpness & physical confidence check
-  // Rejects soft diffuse shadow bands or mild color drift that barely clear threshold.
+  // Guard A: Minimum core sharpness & physical confidence check
   let strongCorePx = 0;
   let gradSum = 0;
+  let scoringZonePx = 0;
+  const scoringR2 = 176 * 176;
   for (let i = 0; i < dart.pixels.length; i++) {
     const idx = dart.pixels[i];
     if (confidence[idx] >= Math.min(0.6, threshold + 0.12)) strongCorePx++;
     gradSum += gradInnovation[idx];
+    const px = idx % W;
+    const py = (idx / W) | 0;
+    const r2 = (px - WARP_CENTER) * (px - WARP_CENTER) + (py - WARP_CENTER) * (py - WARP_CENTER);
+    if (r2 <= scoringR2) scoringZonePx++;
   }
   const meanGrad = gradSum / Math.max(1, dart.pixels.length);
   const meanConf = dart.weightSum / Math.max(1, dart.pixels.length);
   if (strongCorePx < 24 || (meanGrad < 10.5 && meanConf < 0.48)) return null;
 
-  const W = WARP_SIZE;
-
-  // 1. Weighted PCA to find initial principal axis u = (ux, uy) and perpendicular v = (-uy, ux)
+  // 1. Weighted PCA to find principal axis u = (ux, uy) and perpendicular v = (-uy, ux)
   let cxx = 0,
     cyy = 0,
     cxy = 0;
@@ -360,10 +390,19 @@ export function locateDartTip(
     cyy += dy * dy * w;
     cxy += dx * dy * w;
   }
+  cxx /= dart.weightSum;
+  cyy /= dart.weightSum;
+  cxy /= dart.weightSum;
+  const trace = cxx + cyy;
+  const det = Math.max(0, (cxx - cyy) * (cxx - cyy) * 0.25 + cxy * cxy);
+  const l1 = trace * 0.5 + Math.sqrt(det);
+  const l2 = Math.max(0.5, trace * 0.5 - Math.sqrt(det));
+  const clusterElongation = Math.sqrt(l1 / l2);
+
   let axisAngle = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
   // If the dart is viewed nearly head-on (low elongation < 1.65), wide flight wings can be wider
   // than the foreshortened barrel length and hijack PCA by 90°. Fall back to the exact 3D camera parallax axis!
-  if (dart.elongation < 1.65 && options.parallaxDir) {
+  if (clusterElongation < 1.65 && options.parallaxDir) {
     axisAngle = Math.atan2(options.parallaxDir.y, options.parallaxDir.x);
   }
   let ux = Math.cos(axisAngle);
@@ -391,7 +430,9 @@ export function locateDartTip(
   }
 
   const totalLen = tMax - tMin;
-  if (totalLen < 10) return null;
+  // Guard B: Physical dart projected length MUST be within [11 mm, 174 mm]!
+  // Kills giant 350-400mm surround logo / vibration artifacts immediately.
+  if (totalLen < 11 || totalLen > 174) return null;
 
   // 2. Build 1D cross-sectional width profile along [tMin, tMax] in 16 slices
   const numSlices = 16;
@@ -410,16 +451,21 @@ export function locateDartTip(
     sliceCount[s]++;
   }
 
+  // Guard C: Longitudinal Continuity check — a real dart is a continuous physical rod+flight.
+  // Two disconnected vibration blobs far apart leave huge empty gaps along the axis!
+  let occupiedSlices = 0;
   const sliceWidths = new Float32Array(numSlices);
   for (let s = 0; s < numSlices; s++) {
     if (sliceCount[s] > 0) {
+      occupiedSlices++;
       sliceWidths[s] = sliceMaxW[s] - sliceMinW[s] + 1;
       sliceMeanW[s] /= sliceCount[s];
     }
   }
+  if (occupiedSlices < 8) return null;
 
   // Compare cross-sectional width of the two ends:
-  // End A = slices 0..4 (near tMin), End B = slices 11..15 (near tMax)
+  // End A = slices 0..5 (near tMin), End B = slices 10..15 (near tMax)
   const avgWidth = (start: number, end: number) => {
     let sum = 0;
     let cnt = 0;
@@ -437,7 +483,6 @@ export function locateDartTip(
   const endA = avgWidth(0, 5);
   const endB = avgWidth(10, 15);
 
-  // Endpoint coordinates in canonical space
   const ptA: Point2D = {
     x: dart.meanX + ux * tMin,
     y: dart.meanY + uy * tMin,
@@ -453,7 +498,7 @@ export function locateDartTip(
   let voteA = 0;
   let dominantCue: DartDetection['tipDisambiguation'] = 'combined';
 
-  // Cue 1: Cross-sectional width taper (THE strongest cue! Flights are 2-5x wider than tips!)
+  // Cue 1: Cross-sectional width taper (flights are 2-5x wider than steel tips)
   const widthDiff = endB.peak - endA.peak + (endB.mean - endA.mean) * 0.8;
   const widthRatio = (endB.peak + 1) / (endA.peak + 1);
   if (Math.abs(widthDiff) > 2.2) {
@@ -473,13 +518,10 @@ export function locateDartTip(
     if (dominantCue === 'combined') dominantCue = 'boundary';
   }
 
-  // Cue 3: 3D Side-Tripod Camera Parallax Prior (CRITICAL when phone is mounted to the side of the board!)
-  // A dart protruding out of the board projects its flight in the exact direction of parallaxDir (+grad(w))!
-  // For steep side angles (perspectiveSkew > 0.05), this geometric law holds for EVERY dart shape & color
-  // (including slim flights, pear flights, torpedo barrels, and edge-clipped flights).
+  // Cue 3: 3D Side-Tripod Camera Parallax Prior (+grad(w) points from tip toward flight!)
   if (options.parallaxDir) {
     const dotAB = (ptB.x - ptA.x) * options.parallaxDir.x + (ptB.y - ptA.y) * options.parallaxDir.y;
-    const parallaxNorm = dotAB / (totalLen + 1e-6); // +1 means B leans along parallaxDir => B is flight, A is tip
+    const parallaxNorm = dotAB / (totalLen + 1e-6);
     const skew = options.perspectiveSkew ?? 0.08;
     const parallaxWeight = 1.8 + Math.min(3.6, skew * 26);
     voteA += parallaxNorm * parallaxWeight;
@@ -488,9 +530,7 @@ export function locateDartTip(
     }
   }
 
-  // Cue 4: Subtle gravity/arc prior — when darts are thrown from standard oche height
-  // and camera is mounted near/above or slightly below, flight pixels have higher mass density
-  // on the flight half (sum of foreground area in half B vs half A)
+  // Cue 4: Mass density prior (flight half holds more pixels than needle half)
   let massA = 0;
   let massB = 0;
   for (let s = 0; s < 6; s++) massA += sliceCount[s];
@@ -501,7 +541,6 @@ export function locateDartTip(
   }
 
   // Orient axis u so that u points FROM FLIGHT -> TOWARD TIP!
-  // If voteA >= 0, End A (tMin) is the tip, so flip u -> -u so tip is at the POSITIVE end!
   const tipIsEndA = voteA >= 0;
   if (tipIsEndA) {
     ux = -ux;
@@ -518,7 +557,6 @@ export function locateDartTip(
   }
 
   // 3. Refine the barrel/point line using ONLY the front (tip) 55% of the dart!
-  // Why? Asymmetric flight projection or partial shadow near the flight won't tilt the steel tip axis!
   const barrelCutT = tMin + totalLen * 0.45;
   let bWSum = 0,
     bSx = 0,
@@ -526,7 +564,6 @@ export function locateDartTip(
   for (let i = 0; i < n; i++) {
     if (ts[i] < barrelCutT) continue;
     const idx = dart.pixels[i];
-    // Weight narrow central pixels higher to ignore any sideways residual shadow
     const w = Math.max(0.2, confidence[idx]) / (1 + Math.abs(ws[i]) * 0.15);
     bWSum += w;
     bSx += (idx % W) * w;
@@ -557,23 +594,23 @@ export function locateDartTip(
     const bAng = 0.5 * Math.atan2(2 * bcxy, bcxx - bcyy);
     let candUx = Math.cos(bAng);
     let candUy = Math.sin(bAng);
-    // Keep pointing toward the tip
     if (candUx * ux + candUy * uy < 0) {
       candUx = -candUx;
       candUy = -candUy;
     }
-    // Only accept refined barrel axis if it agrees reasonably with global dart axis (within 22°)
     if (candUx * ux + candUy * uy > 0.927) {
       refUx = candUx;
       refUy = candUy;
     }
   }
 
-  // 4. Find the exact sub-pixel tip contact point along the refined barrel axis!
-  // Project barrel-front pixels onto refined axis, ignore stray outliers far from the axis (|perp| > 5.5mm),
-  // and take the 98th percentile forwardmost projection + trace 1-3mm along the needle if gradient innovation continues.
-  const tipProjections: { t: number; x: number; y: number; w: number }[] = [];
+  // 4. SEGMENT-BASED CONTINUITY TIP LOCALIZATION along the refined barrel axis!
+  // Allows legitimate matte-black shaft gaps between Flight and Barrel+Tip (substantial forward mass),
+  // while rejecting tiny isolated stray wire/vibration specks > 10mm ahead on empty sisal!
+  const tipProjections: { t: number; x: number; y: number; w: number; perp: number }[] = [];
   let flightT = Infinity;
+  let minProjT = Infinity;
+  let maxProjT = -Infinity;
 
   for (let i = 0; i < n; i++) {
     const idx = dart.pixels[i];
@@ -582,36 +619,103 @@ export function locateDartTip(
     const dx = px - refMeanX;
     const dy = py - refMeanY;
     const t = dx * refUx + dy * refUy;
-    const perp = Math.abs(-dx * refUy + dy * refUx);
+    const perpSigned = -dx * refUy + dy * refUx;
+    const perp = Math.abs(perpSigned);
 
     if (t < flightT) flightT = t;
 
-    // Keep pixels tightly aligned to the steel needle / barrel centerline
     if (perp <= 5.5) {
-      tipProjections.push({ t, x: px, y: py, w: confidence[idx] });
+      tipProjections.push({ t, x: px, y: py, w: confidence[idx], perp: perpSigned });
+      if (t < minProjT) minProjT = t;
+      if (t > maxProjT) maxProjT = t;
     }
   }
 
   if (tipProjections.length < 4) return null;
-  tipProjections.sort((a, b) => b.t - a.t);
 
-  // Use the weighted average of the top forwardmost needle pixels (tightly focused on the point!)
-  const topK = Math.min(3, Math.max(1, tipProjections.length));
+  // Group centerline pixels into 2mm longitudinal bins and find contiguous runs (bridging <= 8mm gaps)
+  const binSize = 2.0;
+  const numBins = Math.max(1, Math.min(120, Math.ceil((maxProjT - minProjT) / binSize) + 1));
+  const binWeights = new Float32Array(numBins);
+  for (let i = 0; i < tipProjections.length; i++) {
+    const b = Math.min(numBins - 1, Math.max(0, Math.floor((tipProjections[i].t - minProjT) / binSize)));
+    binWeights[b] += tipProjections[i].w;
+  }
+
+  interface BinRun {
+    startBin: number;
+    endBin: number;
+    weight: number;
+  }
+  const runs: BinRun[] = [];
+  let curStart = -1;
+  let curEnd = -1;
+  let curW = 0;
+  let emptyGap = 0;
+
+  for (let b = 0; b < numBins; b++) {
+    if (binWeights[b] >= 0.25) {
+      if (curStart === -1) {
+        curStart = b;
+        curEnd = b;
+        curW = binWeights[b];
+      } else {
+        curEnd = b;
+        curW += binWeights[b];
+      }
+      emptyGap = 0;
+    } else if (curStart !== -1) {
+      emptyGap++;
+      if (emptyGap > 4) {
+        runs.push({ startBin: curStart, endBin: curEnd, weight: curW });
+        curStart = -1;
+        curEnd = -1;
+        curW = 0;
+        emptyGap = 0;
+      }
+    }
+  }
+  if (curStart !== -1) {
+    runs.push({ startBin: curStart, endBin: curEnd, weight: curW });
+  }
+
+  // Discard trailing tiny stray specks separated by > 12mm from the real dart body,
+  // while preserving genuine collinear Barrel+Tip runs (weight >= 4.5) across matte-black shafts!
+  let tipRunIdx = runs.length - 1;
+  while (tipRunIdx > 0) {
+    const tail = runs[tipRunIdx];
+    const prev = runs[tipRunIdx - 1];
+    const gapMm = (tail.startBin - prev.endBin) * binSize;
+    if (gapMm > 12 && tail.weight < 4.5) {
+      tipRunIdx--;
+    } else {
+      break;
+    }
+  }
+  const contigMaxT =
+    runs.length > 0 ? minProjT + (runs[tipRunIdx].endBin + 1) * binSize + 0.5 : maxProjT + 0.5;
+
+  const validTips = tipProjections
+    .filter((p) => p.t <= contigMaxT)
+    .sort((a, b) => b.t - a.t);
+
+  if (validTips.length < 3) return null;
+
+  const topK = Math.min(3, validTips.length);
   let tipT = 0;
   let tipW = 0;
   let tipPerp = 0;
   for (let i = 0; i < topK; i++) {
-    const item = tipProjections[i];
+    const item = validTips[i];
     const w = Math.max(0.2, item.w);
     tipT += item.t * w;
-    tipPerp += (-(item.x - refMeanX) * refUy + (item.y - refMeanY) * refUx) * w;
+    tipPerp += item.perp * w;
     tipW += w;
   }
   tipT /= tipW;
   tipPerp /= tipW;
 
-  // Sub-pixel needle extension check: step forward at most 2 mm ONLY along exact
-  // non-shadow centerline pixels with strong confidence (never overshoot into sisal/wires!)
+  // Conservative 1-2 mm needle extension ONLY along exact non-shadow high-confidence centerline
   let tipX = refMeanX + refUx * tipT - refUy * tipPerp;
   let tipY = refMeanY + refUy * tipT + refUx * tipPerp;
 
@@ -630,6 +734,10 @@ export function locateDartTip(
 
   const flightX = refMeanX + refUx * flightT;
   const flightY = refMeanY + refUy * flightT;
+  const dartLengthMm = Math.hypot(tipX - flightX, tipY - flightY);
+
+  // Final physical length check after contiguous truncation
+  if (dartLengthMm < 10 || dartLengthMm > 170) return null;
 
   const score = scoreFromCanonicalPoint(tipX, tipY, ringScale);
 
@@ -638,15 +746,86 @@ export function locateDartTip(
   const taperBoost = Math.abs(Math.log(Math.max(0.25, Math.min(4, widthRatio)))) * 0.14;
   const overallConfidence = Math.max(0.35, Math.min(0.99, meanCoreConf * 0.85 + taperBoost + 0.1));
 
+  // Guard D: Reject weak diffuse artifacts (e.g. 49% confidence noise) and surround-only logo triggers!
+  if (overallConfidence < 0.52) return null;
+  if (score.ring === 'MISS') {
+    const tipR = Math.hypot(tipX - WARP_CENTER, tipY - WARP_CENTER);
+    if (tipR > 192 && scoringZonePx < 25) return null;
+    if (overallConfidence < 0.64 || dart.pixels.length < 85 || strongCorePx < 45) return null;
+  }
+
   return {
     tip: { x: tipX, y: tipY },
     flight: { x: flightX, y: flightY },
     axisAngleRad: Math.atan2(refUy, refUx),
-    dartLengthMm: Math.hypot(tipX - flightX, tipY - flightY),
+    dartLengthMm,
     confidence: overallConfidence,
     areaPx: dart.pixels.length,
     shadowPixelsRejected,
     score,
     tipDisambiguation: dominantCue,
   };
+}
+
+/**
+ * Detect 1 to `maxDarts` distinct darts that landed in the same settled frame!
+ * Enables fast/rapid-fire throwing tempos without ever forcing the player to wait
+ * between throws or fusing two nearby darts into one bogus diagonal blob.
+ */
+export function locateDartsInFrame(
+  analysis: ForegroundAnalysis,
+  options: TipLocateOptions = {},
+  maxDarts = 3
+): DartDetection[] {
+  const { confidence, gradInnovation } = analysis;
+  const threshold = options.confidenceThreshold ?? 0.34;
+  const limit = Math.max(1, Math.min(3, maxDarts));
+
+  const binary = buildCleanBinaryMask(confidence, gradInnovation, threshold);
+
+  // Guard 1: Board-wide lighting/camera-bump guard!
+  // Up to 3 darts simultaneously change at most ~16% of the board (~28,000 px); 1 dart ~12,500 px.
+  let totalBinaryPx = 0;
+  for (let i = 0; i < binary.length; i++) totalBinaryPx += binary[i];
+  const maxAllowedPx = limit === 1 ? 19500 : 28500;
+  if (totalBinaryPx < 48 || totalBinaryPx > maxAllowedPx) return [];
+
+  const components = extractComponents(binary, confidence);
+  const clusters = clusterDartComponents(components, options.parallaxDir, limit);
+  if (clusters.length === 0) return [];
+
+  // Guard 2: Spatial concentration guard across accepted clusters!
+  // Real dart(s) concentrate foreground pixels into compact dart clusters; diffuse AWB/flicker
+  // scatters specks across the whole board (< 44% captured by top clusters) -> REJECT!
+  let clusteredPx = 0;
+  for (let i = 0; i < clusters.length; i++) clusteredPx += clusters[i].pixels.length;
+  const concentration = clusteredPx / Math.max(1, totalBinaryPx);
+  if (concentration < 0.44) return [];
+
+  const detections: DartDetection[] = [];
+  for (let i = 0; i < clusters.length; i++) {
+    const det = analyzeSingleDartCluster(clusters[i], analysis, threshold, options);
+    if (!det) continue;
+
+    // Deduplicate overlapping detections (two fragments of the same tip within 7 mm)
+    const isDup = detections.some(
+      (prev) => Math.hypot(prev.tip.x - det.tip.x, prev.tip.y - det.tip.y) < 7
+    );
+    if (!isDup) {
+      detections.push(det);
+    }
+  }
+
+  return detections;
+}
+
+/**
+ * Pinpoint the single strongest dart tip (backward-compatible API for tests & single-throw eval).
+ */
+export function locateDartTip(
+  analysis: ForegroundAnalysis,
+  options: TipLocateOptions = {}
+): DartDetection | null {
+  const results = locateDartsInFrame(analysis, options, 1);
+  return results.length > 0 ? results[0] : null;
 }

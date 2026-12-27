@@ -331,4 +331,170 @@ describe('Multi-system shadow-invariant & low-light dart detection', () => {
     expect(realCheck).not.toBeNull();
     expect(detected).toEqual(['T20']);
   });
+
+  it('eliminates false MISS triggers from 1.5px board impact vibration and white outer-surround logos (GOAT/EVERSCORE)', () => {
+    const cleanBoard = generateSyntheticCanonicalBoard({ lightLevel: 0.6 }, 4242);
+
+    // Paint bright white high-contrast surround lettering at top (y=18) and bottom (y=422) like GOAT/EVERSCORE
+    const W = 440;
+    for (let y = 14; y <= 24; y++) {
+      for (let x = 165; x <= 275; x += 6) {
+        for (let k = 0; k < 3; k++) {
+          const i = (y * W + Math.min(W - 1, x + k)) * 3;
+          cleanBoard[i] = 240;
+          cleanBoard[i + 1] = 240;
+          cleanBoard[i + 2] = 240;
+        }
+      }
+    }
+    for (let y = 414; y <= 424; y++) {
+      for (let x = 145; x <= 295; x += 6) {
+        for (let k = 0; k < 3; k++) {
+          const i = (y * W + Math.min(W - 1, x + k)) * 3;
+          cleanBoard[i] = 240;
+          cleanBoard[i + 1] = 240;
+          cleanBoard[i + 2] = 240;
+        }
+      }
+    }
+
+    // Shift entire frame by (+1.5, -1.2) px to simulate OSB wall / tripod impact vibration — NO DART!
+    const vibrated = new Float32Array(cleanBoard.length);
+    for (let y = 0; y < W; y++) {
+      const sy = Math.max(0, Math.min(W - 1.001, y - 1.2));
+      const y0 = Math.floor(sy);
+      const y1 = Math.min(W - 1, y0 + 1);
+      const wy = sy - y0;
+      for (let x = 0; x < W; x++) {
+        const sx = Math.max(0, Math.min(W - 1.001, x + 1.5));
+        const x0 = Math.floor(sx);
+        const x1 = Math.min(W - 1, x0 + 1);
+        const wx = sx - x0;
+        const dst = (y * W + x) * 3;
+        const i00 = (y0 * W + x0) * 3;
+        const i10 = (y0 * W + x1) * 3;
+        const i01 = (y1 * W + x0) * 3;
+        const i11 = (y1 * W + x1) * 3;
+        for (let c = 0; c < 3; c++) {
+          vibrated[dst + c] =
+            cleanBoard[i00 + c] * (1 - wx) * (1 - wy) +
+            cleanBoard[i10 + c] * wx * (1 - wy) +
+            cleanBoard[i01 + c] * (1 - wx) * wy +
+            cleanBoard[i11 + c] * wx * wy;
+        }
+      }
+    }
+
+    const analysis = analyzeDartDifference(vibrated, cleanBoard, {
+      ...DEFAULT_DETECTION_CONFIG,
+      noiseSigma: 3.0,
+      stackedFrames: 4,
+    });
+
+    // Alignment should detect and compensate the micro-shift cleanly
+    expect(Math.hypot(analysis.shiftApplied.dx, analysis.shiftApplied.dy)).toBeGreaterThan(1.0);
+    const falseDet = locateDartTip(analysis);
+    expect(falseDet).toBeNull();
+  });
+
+  it('detects BOTH darts simultaneously when a fast thrower lands 2 darts before stabilization finishes', () => {
+    const cleanBoard = generateSyntheticCanonicalBoard({ lightLevel: 0.55 }, 5150);
+    const detected: string[] = [];
+
+    const tracker = new DartVisionTracker({
+      onDartDetected: (d) => detected.push(d.score.label),
+      onPulloutDetected: () => undefined,
+      onReferenceCaptured: () => undefined,
+    });
+    tracker.setReferenceDirectly(cleanBoard, {
+      meanLuma: 88,
+      noiseSigma: 3.0,
+      isLowLight: false,
+      sideGradientRatio: 1.12,
+      qualityScore: 88,
+      statusLabel: 'Dobre',
+      recommendedProfile: 'Dobre · stacking 3 kl.',
+    });
+
+    // Rapid-fire: T20 and D16 both land in the SAME settled frame!
+    const d1 = makeSimulatedDart(polarToCanonical(0, 103), -55, 62, [235, 60, 50]); // T20
+    const d2 = makeSimulatedDart(polarToCanonical(234, 166), -48, 60, [50, 185, 240]); // D16
+    const twoDartFrame = renderSimulatedDartsOnBoard(
+      cleanBoard,
+      [d1, d2],
+      {
+        lightLevel: 0.55,
+        isoNoise: 2.0,
+        shadowAngleDeg: 30,
+        shadowStrength: 0.48,
+        shadowLengthScale: 1.15,
+        exposureShift: 1.03,
+      },
+      71
+    );
+
+    tracker.evaluateSettledFrame(twoDartFrame, 1000);
+    expect(detected.length).toBe(2);
+    expect(new Set(detected)).toEqual(new Set(['T20', 'D16']));
+    expect(tracker.getState()).toBe('IDLE_READY');
+  });
+
+  it('clears WAIT_PULLOUT immediately on Undo and reliably detects pullout under shifted lighting & 1px bump', () => {
+    const cleanBoard = generateSyntheticCanonicalBoard({ lightLevel: 0.52 }, 8181);
+    const detected: string[] = [];
+    let pulloutCount = 0;
+
+    const tracker = new DartVisionTracker({
+      onDartDetected: (d) => detected.push(d.score.label),
+      onPulloutDetected: () => {
+        pulloutCount++;
+      },
+      onReferenceCaptured: () => undefined,
+    });
+    tracker.setReferenceDirectly(cleanBoard);
+
+    const env = {
+      lightLevel: 0.52,
+      isoNoise: 2.0,
+      shadowAngleDeg: 40,
+      shadowStrength: 0.45,
+      shadowLengthScale: 1.1,
+      exposureShift: 1.0,
+    };
+
+    const d1 = makeSimulatedDart(polarToCanonical(0, 103), -55, 62, [230, 52, 48]); // T20
+    const d2 = makeSimulatedDart(polarToCanonical(18, 134), -48, 60, [52, 185, 235]); // 1
+    const d3 = makeSimulatedDart(polarToCanonical(198, 103), -66, 65, [242, 200, 60]); // T19
+
+    tracker.evaluateSettledFrame(renderSimulatedDartsOnBoard(cleanBoard, [d1], env, 1), 1000);
+    tracker.evaluateSettledFrame(renderSimulatedDartsOnBoard(cleanBoard, [d1, d2], env, 2), 1600);
+    tracker.evaluateSettledFrame(renderSimulatedDartsOnBoard(cleanBoard, [d1, d2, d3], env, 3), 2200);
+    expect(tracker.getState()).toBe('WAIT_PULLOUT');
+
+    // Simulate Undo of Dart 3 -> tracker must immediately leave WAIT_PULLOUT!
+    tracker.syncWithTurnState(2, false, false);
+    expect(tracker.getState()).toBe('IDLE_READY');
+
+    // Sync back to 3 darts (WAIT_PULLOUT), then pull darts out with a 1px board shift + warm lighting shift
+    tracker.syncWithTurnState(3, true, false);
+    expect(tracker.getState()).toBe('WAIT_PULLOUT');
+
+    const W = 440;
+    const bumpedEmpty = new Float32Array(cleanBoard.length);
+    for (let y = 0; y < W; y++) {
+      const sy = Math.min(W - 1, y + 1);
+      for (let x = 0; x < W; x++) {
+        const sx = Math.min(W - 1, x + 1);
+        const src = (sy * W + sx) * 3;
+        const dst = (y * W + x) * 3;
+        bumpedEmpty[dst] = Math.min(255, cleanBoard[src] * 1.08);
+        bumpedEmpty[dst + 1] = Math.min(255, cleanBoard[src + 1] * 1.02);
+        bumpedEmpty[dst + 2] = Math.min(255, cleanBoard[src + 2] * 0.94);
+      }
+    }
+
+    tracker.evaluateSettledFrame(bumpedEmpty, 3500);
+    expect(pulloutCount).toBe(1);
+    expect(tracker.getState()).toBe('IDLE_READY');
+  });
 });
