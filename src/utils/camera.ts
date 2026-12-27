@@ -1,7 +1,10 @@
 /**
- * Cross-platform iPhone (Safari) & Android (Chrome) Camera + WakeLock controller.
- * Safely exposes rear-camera stream, optical/digital zoom, torch (flashlight),
- * exposure compensation, and Screen Wake Lock so the phone stays awake on a tripod.
+ * Cross-platform Android (Chrome / Samsung Internet) & iPhone (Safari) Camera + WakeLock controller.
+ *
+ * Key mobile reliability guarantees:
+ *  - Must be called directly from a user click/tap gesture so Android & iOS always show the camera prompt.
+ *  - Uses progressive constraint fallbacks (no strict `min` width or `max` frameRate that break portrait Android cameras).
+ *  - Detects in-app WebViews (Messenger/Instagram/WhatsApp) and denied permissions with clear Polish instructions.
  */
 
 export interface CameraCapabilities {
@@ -24,34 +27,107 @@ interface ExtendedCapabilities extends MediaTrackCapabilities {
   exposureCompensation?: { min: number; max: number; step: number };
 }
 
+export function isLikelyInAppBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /FBAN|FBAV|Instagram|Line\/|MicroMessenger|Snapchat|TikTok|wv\)/i.test(ua);
+}
+
+export function formatCameraErrorPolish(err: unknown): string {
+  const name = err instanceof DOMException ? err.name : err instanceof Error ? err.name : '';
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+
+  if (isLikelyInAppBrowser()) {
+    return 'Przeglądarka wewnątrz aplikacji (np. Messenger / Instagram) blokuje kamerę. Otwórz ten link bezpośrednio w Chrome (Android) lub Safari (iPhone).';
+  }
+
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || /not allowed|denied|permission/i.test(msg)) {
+    return 'Brak zgody na aparat. Kliknij ikonę ustawień/kłódki obok paska adresu → Uprawnienia / Aparat → Zezwól, albo kliknij „Włącz kamerę” poniżej.';
+  }
+
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return 'Nie wykryto kamery w tym urządzeniu.';
+  }
+
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return 'Kamera jest zajęta przez inną aplikację. Zamknij inne aplikacje używające aparatu i spróbuj ponownie.';
+  }
+
+  return msg || 'Nie udało się uruchomić kamery. Sprawdź uprawnienia w przeglądarce.';
+}
+
+async function requestStreamWithFallbacks(preferredDeviceId?: string): Promise<MediaStream> {
+  const attempts: MediaStreamConstraints[] = preferredDeviceId
+    ? [
+        {
+          video: {
+            deviceId: { exact: preferredDeviceId },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+          audio: false,
+        },
+        {
+          video: { deviceId: { exact: preferredDeviceId } },
+          audio: false,
+        },
+        { video: { facingMode: { ideal: 'environment' } }, audio: false },
+        { video: true, audio: false },
+      ]
+    : [
+        // Attempt 1: Crisp 720p rear camera (NO strict `min` width or `max` fps that break Android portrait!)
+        {
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+          audio: false,
+        },
+        // Attempt 2: Plain rear camera without resolution hints
+        {
+          video: { facingMode: 'environment' },
+          audio: false,
+        },
+        // Attempt 3: Universal fallback (any available camera)
+        {
+          video: true,
+          audio: false,
+        },
+      ];
+
+  let lastErr: unknown = null;
+  for (const constraints of attempts) {
+    try {
+      return await navigator.mediaDevices.getUserMedia(constraints);
+    } catch (err) {
+      lastErr = err;
+      const errName = err instanceof DOMException ? err.name : '';
+      // If user explicitly denied permission, don't keep retrying other constraints
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+        throw err;
+      }
+    }
+  }
+  throw lastErr ?? new Error('Nie udało się otworzyć strumienia kamery.');
+}
+
 export async function startRearCamera(
   preferredDeviceId?: string
 ): Promise<CameraSession> {
-  if (!navigator.mediaDevices?.getUserMedia) {
+  if (typeof window !== 'undefined' && !window.isSecureContext) {
     throw new Error(
-      'Twoja przeglądarka nie udostępnia kamery (wymagane HTTPS lub localhost).'
+      'Kamera wymaga bezpiecznego połączenia HTTPS. Otwórz stronę przez adres https://.'
     );
   }
 
-  const videoConstraints: MediaTrackConstraints = preferredDeviceId
-    ? {
-        deviceId: { exact: preferredDeviceId },
-        width: { ideal: 1280, min: 640 },
-        height: { ideal: 720, min: 480 },
-        frameRate: { ideal: 30, max: 30 },
-      }
-    : {
-        facingMode: { ideal: 'environment' },
-        width: { ideal: 1280, min: 640 },
-        height: { ideal: 720, min: 480 },
-        frameRate: { ideal: 30, max: 30 },
-      };
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error(
+      'Twoja przeglądarka nie udostępnia kamery. Otwórz link bezpośrednio w Chrome (Android) lub Safari (iPhone).'
+    );
+  }
 
-  const stream = await navigator.mediaDevices.getUserMedia({
-    video: videoConstraints,
-    audio: false,
-  });
-
+  const stream = await requestStreamWithFallbacks(preferredDeviceId);
   const track = stream.getVideoTracks()[0];
   if (!track) {
     stream.getTracks().forEach((t) => t.stop());
@@ -63,7 +139,6 @@ export async function startRearCamera(
     ? track.getCapabilities()
     : {}) as ExtendedCapabilities;
 
-  // Prefer continuous focus & exposure initially; user can adjust exposure compensation
   const capabilities: CameraCapabilities = {
     hasTorch: Boolean(caps.torch),
     zoomRange: caps.zoom
@@ -89,6 +164,46 @@ export async function startRearCamera(
     width: settings.width ?? 1280,
     height: settings.height ?? 720,
   };
+}
+
+export function stopCameraSession(session: CameraSession | null): void {
+  if (!session) return;
+  try {
+    session.stream.getTracks().forEach((t) => t.stop());
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Safely attach a MediaStream to an HTMLVideoElement across iOS Safari & Android Chrome
+ * without throwing a false camera permission error if play() needs muted/inline setup.
+ */
+export async function attachStreamToVideo(
+  video: HTMLVideoElement,
+  stream: MediaStream
+): Promise<void> {
+  video.muted = true;
+  video.playsInline = true;
+  video.setAttribute('muted', '');
+  video.setAttribute('playsinline', '');
+  video.setAttribute('webkit-playsinline', '');
+  if (video.srcObject !== stream) {
+    video.srcObject = stream;
+  }
+  try {
+    await video.play();
+  } catch {
+    // Some strict Android/iOS builds require waiting for loadedmetadata before play()
+    await new Promise<void>((resolve) => {
+      const onMeta = () => {
+        video.removeEventListener('loadedmetadata', onMeta);
+        video.play().catch(() => undefined).finally(() => resolve());
+      };
+      video.addEventListener('loadedmetadata', onMeta, { once: true });
+      window.setTimeout(resolve, 600);
+    });
+  }
 }
 
 export async function listVideoDevices(): Promise<MediaDeviceInfo[]> {
@@ -132,7 +247,7 @@ export function createWakeLockController(): WakeLockController {
         sentinel = await nav.wakeLock.request('screen');
       }
     } catch {
-      // iOS < 16.4 or background tab may reject Wake Lock safely
+      // ignore unsupported wake lock
     }
   };
 

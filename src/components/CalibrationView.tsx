@@ -13,8 +13,8 @@ import {
 } from 'lucide-react';
 import {
   applyCameraTrackConstraint,
+  attachStreamToVideo,
   listVideoDevices,
-  startRearCamera,
   type CameraSession,
 } from '../utils/camera';
 import { autoDetectDartboard } from '../vision/autoDetectBoard';
@@ -33,9 +33,13 @@ import {
 
 interface CalibrationViewProps {
   initialCalibration: BoardCalibration | null;
+  cameraSession: CameraSession | null;
+  cameraError: string | null;
+  cameraOpening: boolean;
+  onRequestCamera: (deviceId?: string) => Promise<CameraSession | null>;
   onCancel: () => void;
   onSwitchToSimulator: () => void;
-  onComplete: (calibration: BoardCalibration, deviceId?: string) => void;
+  onComplete: (calibration: BoardCalibration) => void;
 }
 
 const DEFAULT_ANCHORS_NORM: [Point2D, Point2D, Point2D, Point2D] = [
@@ -68,6 +72,10 @@ function getContainedVideoRect(
 
 export const CalibrationView: React.FC<CalibrationViewProps> = ({
   initialCalibration,
+  cameraSession,
+  cameraError,
+  cameraOpening,
+  onRequestCamera,
   onCancel,
   onSwitchToSimulator,
   onComplete,
@@ -76,7 +84,6 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   const overlayRef = useRef<HTMLCanvasElement | null>(null);
   const loupeRef = useRef<HTMLCanvasElement | null>(null);
   const sampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const sessionRef = useRef<CameraSession | null>(null);
 
   const [pointsNorm, setPointsNorm] = useState<[Point2D, Point2D, Point2D, Point2D]>(
     initialCalibration?.pointsNorm ?? DEFAULT_ANCHORS_NORM
@@ -85,9 +92,7 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
   const [manualFineTune, setManualFineTune] = useState(false);
 
-  const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraReady, setCameraReady] = useState(false);
-  const [cameraCaps, setCameraCaps] = useState<CameraSession['capabilities'] | null>(null);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | undefined>(undefined);
 
@@ -134,50 +139,34 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
     return false;
   }, []);
 
-  const stopCamera = useCallback(() => {
-    if (sessionRef.current) {
-      sessionRef.current.stream.getTracks().forEach((t) => t.stop());
-      sessionRef.current = null;
-    }
-  }, []);
-
-  const initCamera = useCallback(
-    async (deviceId?: string) => {
-      stopCamera();
-      setCameraError(null);
-      setCameraReady(false);
-      setCameraCaps(null);
-      setAutoStatus('scanning');
-      setAutoMsg('Uruchamiam kamerę i wykrywam tarczę...');
-      try {
-        const session = await startRearCamera(deviceId);
-        sessionRef.current = session;
-        setCameraCaps(session.capabilities);
-        if (videoRef.current) {
-          videoRef.current.srcObject = session.stream;
-          await videoRef.current.play();
-        }
-        setCameraReady(true);
-        if (session.capabilities.zoomRange) {
-          setZoomVal(session.capabilities.zoomRange.min);
-        }
-        const devs = await listVideoDevices();
-        setDevices(devs);
-      } catch (err) {
-        const msg =
-          err instanceof Error
-            ? err.message
-            : 'Nie udało się uruchomić kamery. Sprawdź uprawnienia w przeglądarce.';
-        setCameraError(msg);
-      }
-    },
-    [stopCamera]
-  );
-
+  // Attach shared gesture-acquired MediaStream cleanly to <video>
   useEffect(() => {
-    initCamera(selectedDeviceId);
-    return () => stopCamera();
-  }, [initCamera, selectedDeviceId, stopCamera]);
+    let active = true;
+    if (!cameraSession) {
+      setCameraReady(false);
+      return;
+    }
+    setAutoStatus('scanning');
+    setAutoMsg('Wykrywam tarczę...');
+    if (cameraSession.capabilities.zoomRange) {
+      setZoomVal(cameraSession.capabilities.zoomRange.min);
+    }
+
+    const bind = async () => {
+      if (videoRef.current) {
+        await attachStreamToVideo(videoRef.current, cameraSession.stream);
+      }
+      if (!active) return;
+      setCameraReady(true);
+      const devs = await listVideoDevices();
+      if (active) setDevices(devs);
+    };
+
+    void bind();
+    return () => {
+      active = false;
+    };
+  }, [cameraSession]);
 
   // Automatically detect the dartboard as soon as camera exposure warms up!
   useEffect(() => {
@@ -434,7 +423,7 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   };
 
   const handleToggleTorch = async () => {
-    const track = sessionRef.current?.track;
+    const track = cameraSession?.track;
     if (!track) return;
     const next = !torchOn;
     const ok = await applyCameraTrackConstraint(track, { torch: next });
@@ -443,13 +432,13 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
 
   const handleZoomChange = async (val: number) => {
     setZoomVal(val);
-    const track = sessionRef.current?.track;
+    const track = cameraSession?.track;
     if (track) await applyCameraTrackConstraint(track, { zoom: val });
   };
 
   const handleExposureChange = async (val: number) => {
     setExposureVal(val);
-    const track = sessionRef.current?.track;
+    const track = cameraSession?.track;
     if (track) await applyCameraTrackConstraint(track, { exposureCompensation: val });
   };
 
@@ -458,14 +447,15 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
     const curIdx = devices.findIndex((d) => d.deviceId === selectedDeviceId);
     const next = devices[(curIdx + 1) % devices.length];
     setSelectedDeviceId(next.deviceId);
+    void onRequestCamera(next.deviceId);
   };
 
-  const caps = cameraCaps;
+  const caps = cameraSession?.capabilities ?? null;
 
   return (
     <main className="cal-container" style={{ paddingBottom: 'calc(64px + env(safe-area-inset-bottom, 0px))' }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-        <div>
+        <div style={{ minWidth: 0 }}>
           <h1 style={{ fontSize: '1.15rem' }}>Ustawienie kamery</h1>
           <p style={{ margin: '2px 0 0', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
             Skieruj aparat na tarczę — siatka dopasuje się automatycznie.
@@ -476,17 +466,28 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
         </button>
       </div>
 
-      {cameraError ? (
+      {cameraError || (!cameraSession && !cameraOpening) ? (
         <div className="surface-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div className="alert-box" style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
-            <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
-            <div>
-              <strong>Brak dostępu do kamery:</strong> {cameraError}
+          {cameraError ? (
+            <div className="alert-box" style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
+              <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+              <div>
+                <strong>Brak dostępu do kamery:</strong> {cameraError}
+              </div>
             </div>
-          </div>
+          ) : (
+            <p style={{ margin: 0, fontSize: '0.88rem', color: 'var(--text-secondary)' }}>
+              Kliknij przycisk poniżej, aby system telefonu zapytał o zgodę na aparat.
+            </p>
+          )}
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-            <button type="button" className="btn btn-primary" onClick={() => initCamera(selectedDeviceId)}>
-              <RefreshCw size={16} /> Spróbuj ponownie
+            <button
+              type="button"
+              id="btn-enable-camera"
+              className="btn btn-primary"
+              onClick={() => void onRequestCamera(selectedDeviceId)}
+            >
+              <RefreshCw size={16} /> Włącz kamerę
             </button>
             <button type="button" className="btn btn-secondary" onClick={onSwitchToSimulator}>
               Tryb testowy
@@ -554,15 +555,11 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
               className="btn btn-primary btn-lg"
               disabled={!cameraReady}
               onClick={() => {
-                stopCamera();
-                onComplete(
-                  {
-                    pointsNorm,
-                    ringScale,
-                    timestamp: Date.now(),
-                  },
-                  selectedDeviceId
-                );
+                onComplete({
+                  pointsNorm,
+                  ringScale,
+                  timestamp: Date.now(),
+                });
               }}
             >
               <Check size={19} /> Zacznij grę

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Crosshair, Home } from 'lucide-react';
 import { CalibrationView } from './components/CalibrationView';
 import { LiveMatchView } from './components/LiveMatchView';
@@ -10,6 +10,12 @@ import {
   type PlayerProfile,
   createMatchState,
 } from './game/gameEngine';
+import {
+  type CameraSession,
+  formatCameraErrorPolish,
+  startRearCamera,
+  stopCameraSession,
+} from './utils/camera';
 import {
   loadActivePlayers,
   loadMatchSettings,
@@ -36,8 +42,13 @@ export const App: React.FC = () => {
   const [calibration, setCalibration] = useState<BoardCalibration | null>(() =>
     loadSavedCalibration()
   );
-  const [preferredDeviceId, setPreferredDeviceId] = useState<string | undefined>(undefined);
   const [match, setMatch] = useState<MatchState>(() => createMatchState(players, settings));
+
+  // Shared live CameraSession acquired directly from user tap gestures (Android & iOS safe!)
+  const [cameraSession, setCameraSession] = useState<CameraSession | null>(null);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [cameraOpening, setCameraOpening] = useState(false);
+  const sessionRef = useRef<CameraSession | null>(null);
 
   useEffect(() => {
     saveActivePlayers(players);
@@ -50,6 +61,51 @@ export const App: React.FC = () => {
   useEffect(() => {
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
   }, [screen]);
+
+  const releaseCamera = useCallback(() => {
+    if (sessionRef.current) {
+      stopCameraSession(sessionRef.current);
+      sessionRef.current = null;
+      setCameraSession(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => releaseCamera();
+  }, [releaseCamera]);
+
+  /**
+   * Must be invoked directly from an onClick / tap handler so Android Chrome & iOS Safari
+   * preserve the user gesture and ALWAYS display the native camera permission dialog.
+   */
+  const requestCameraFromGesture = useCallback(
+    async (deviceId?: string): Promise<CameraSession | null> => {
+      setCameraError(null);
+      setCameraOpening(true);
+      // Reuse existing live stream if no lens change requested and track is still live
+      if (!deviceId && sessionRef.current && sessionRef.current.track.readyState === 'live') {
+        setCameraOpening(false);
+        return sessionRef.current;
+      }
+      if (sessionRef.current) {
+        stopCameraSession(sessionRef.current);
+        sessionRef.current = null;
+        setCameraSession(null);
+      }
+      try {
+        const session = await startRearCamera(deviceId);
+        sessionRef.current = session;
+        setCameraSession(session);
+        setCameraOpening(false);
+        return session;
+      } catch (err) {
+        setCameraError(formatCameraErrorPolish(err));
+        setCameraOpening(false);
+        return null;
+      }
+    },
+    []
+  );
 
   const handleAddToRoster = (profile: PlayerProfile) => {
     setSavedRoster((prev) => {
@@ -71,9 +127,29 @@ export const App: React.FC = () => {
       setCalibration(cal);
       saveCalibration(cal);
     }
+    if (targetMode === 'simulator') {
+      releaseCamera();
+    }
     setMode(targetMode);
     setMatch(createMatchState(cleanPlayers, settings));
     setScreen('match');
+  };
+
+  const handleOpenCalibrationFromGesture = () => {
+    // Call getUserMedia synchronously inside click event before switching views!
+    void requestCameraFromGesture();
+    setScreen('calibrate');
+  };
+
+  const handleQuickCameraMatchFromGesture = () => {
+    void requestCameraFromGesture();
+    launchMatch('camera', calibration);
+  };
+
+  const handleGoLobby = () => {
+    releaseCamera();
+    setCameraError(null);
+    setScreen('lobby');
   };
 
   return (
@@ -83,7 +159,7 @@ export const App: React.FC = () => {
           <div className="brand-mark">
             <img src="./icons/icon-192.png" alt="DartVision" />
           </div>
-          <div>
+          <div style={{ minWidth: 0 }}>
             <div className="brand-title">DartVision</div>
             <div className="brand-sub">
               {screen === 'lobby'
@@ -112,7 +188,7 @@ export const App: React.FC = () => {
               type="button"
               id="btn-back-lobby"
               className="btn btn-ghost btn-sm"
-              onClick={() => setScreen('lobby')}
+              onClick={handleGoLobby}
             >
               <Home size={15} /> Lobby
             </button>
@@ -129,8 +205,8 @@ export const App: React.FC = () => {
           onPlayersChange={setPlayers}
           onAddToRoster={handleAddToRoster}
           onSettingsChange={setSettings}
-          onStartCameraCalibration={() => setScreen('calibrate')}
-          onStartCameraQuick={() => launchMatch('camera', calibration)}
+          onStartCameraCalibration={handleOpenCalibrationFromGesture}
+          onStartCameraQuick={handleQuickCameraMatchFromGesture}
           onStartSimulator={() => launchMatch('simulator', null)}
         />
       )}
@@ -138,10 +214,13 @@ export const App: React.FC = () => {
       {screen === 'calibrate' && (
         <CalibrationView
           initialCalibration={calibration}
-          onCancel={() => setScreen('lobby')}
+          cameraSession={cameraSession}
+          cameraError={cameraError}
+          cameraOpening={cameraOpening}
+          onRequestCamera={requestCameraFromGesture}
+          onCancel={handleGoLobby}
           onSwitchToSimulator={() => launchMatch('simulator', null)}
-          onComplete={(cal, deviceId) => {
-            setPreferredDeviceId(deviceId);
+          onComplete={(cal) => {
             launchMatch('camera', cal);
           }}
         />
@@ -152,11 +231,13 @@ export const App: React.FC = () => {
           mode={mode}
           match={match}
           calibration={calibration}
-          preferredDeviceId={preferredDeviceId}
+          cameraSession={cameraSession}
+          cameraError={cameraError}
+          onRequestCamera={requestCameraFromGesture}
           onMatchChange={setMatch}
           onRecalibrate={() => setScreen('calibrate')}
           onRematch={() => setMatch(createMatchState(players, settings))}
-          onExitToLobby={() => setScreen('lobby')}
+          onExitToLobby={handleGoLobby}
         />
       )}
     </div>

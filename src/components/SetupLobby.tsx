@@ -373,17 +373,18 @@ export const SetupLobby: React.FC<SetupLobbyProps> = ({
         </div>
 
         {hasSavedCalibration && (
-          <div style={{ marginTop: 10, display: 'flex', justifyContent: 'flex-start' }}>
+          <div style={{ marginTop: 10 }}>
             <button
               type="button"
               id="btn-quick-resume-cal"
               className="btn btn-ghost btn-sm"
+              style={{ width: '100%', justifyContent: 'center' }}
               onClick={() => {
                 unlockAudioOnGesture();
                 onStartCameraQuick();
               }}
             >
-              Statyw stoi w tym samym miejscu? Użyj zapisanej kalibracji i przejdź od razu do gry →
+              Użyj zapisanej kalibracji i graj →
             </button>
           </div>
         )}

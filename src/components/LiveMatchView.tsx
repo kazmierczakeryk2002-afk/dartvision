@@ -42,8 +42,8 @@ import {
 } from '../game/voiceCaller';
 import {
   applyCameraTrackConstraint,
+  attachStreamToVideo,
   createWakeLockController,
-  startRearCamera,
   type CameraSession,
 } from '../utils/camera';
 import { AcousticImpactAssist } from '../vision/acousticAssist';
@@ -101,7 +101,9 @@ interface LiveMatchViewProps {
   mode: 'camera' | 'simulator';
   match: MatchState;
   calibration: BoardCalibration | null;
-  preferredDeviceId?: string;
+  cameraSession: CameraSession | null;
+  cameraError: string | null;
+  onRequestCamera: (deviceId?: string) => Promise<CameraSession | null>;
   onMatchChange: React.Dispatch<React.SetStateAction<MatchState>>;
   onRecalibrate: () => void;
   onRematch: () => void;
@@ -223,7 +225,9 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
   mode,
   match,
   calibration,
-  preferredDeviceId,
+  cameraSession,
+  cameraError,
+  onRequestCamera,
   onMatchChange,
   onRecalibrate,
   onRematch,
@@ -237,9 +241,8 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     match.settings.voiceCaller ? 'full' : 'off'
   );
   const [torchOn, setTorchOn] = useState(false);
-  const [hasTorch, setHasTorch] = useState(false);
   const [acousticOn, setAcousticOn] = useState(false);
-  const [cameraError, setCameraError] = useState<string | null>(null);
+  const hasTorch = Boolean(cameraSession?.capabilities.hasTorch);
 
   const [cvConfig, setCvConfig] = useState<DetectionConfig>({ ...DEFAULT_DETECTION_CONFIG });
   const [telemetry, setTelemetry] = useState<TrackerTelemetry>(DEFAULT_TELEMETRY);
@@ -265,7 +268,6 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
 
   // Camera & canvas refs
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const sessionRef = useRef<CameraSession | null>(null);
   const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const diagCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const grabCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -496,9 +498,9 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     }
   }, [activeTab, mode, paintCanonicalLive, paintDiagnosticCanvas, turnDetections]);
 
-  // MODE A: Real Tripod Camera Loop (front OR side-mounted!) + Screen Wake Lock
+  // MODE A: Real Tripod Camera Loop using shared gesture-acquired CameraSession + Wake Lock
   useEffect(() => {
-    if (mode !== 'camera') return;
+    if (mode !== 'camera' || !cameraSession) return;
     const wakeLock = createWakeLockController();
     wakeLock.acquire();
 
@@ -506,83 +508,65 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     let loopTimer: number | null = null;
 
     const start = async () => {
-      try {
-        setCameraError(null);
-        const session = await startRearCamera(preferredDeviceId);
-        if (cancelled) {
-          session.stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        sessionRef.current = session;
-        setHasTorch(session.capabilities.hasTorch);
-        if (videoRef.current) {
-          videoRef.current.srcObject = session.stream;
-          await videoRef.current.play();
-        }
-        trackerRef.current?.startReferenceCapture(12);
+      if (videoRef.current) {
+        await attachStreamToVideo(videoRef.current, cameraSession.stream);
+      }
+      if (cancelled) return;
+      trackerRef.current?.startReferenceCapture(12);
 
-        const grabW = 640;
-        const processFrame = () => {
-          if (cancelled) return;
-          const video = videoRef.current;
-          const tracker = trackerRef.current;
-          if (video && video.readyState >= 2 && tracker && calibration) {
-            const grabH = Math.max(
-              240,
-              Math.round((video.videoHeight / Math.max(1, video.videoWidth)) * grabW)
-            );
-            if (!grabCanvasRef.current) grabCanvasRef.current = document.createElement('canvas');
-            const gCanvas = grabCanvasRef.current;
-            if (gCanvas.width !== grabW || gCanvas.height !== grabH) {
-              gCanvas.width = grabW;
-              gCanvas.height = grabH;
-            }
-            const gCtx = gCanvas.getContext('2d', { willReadFrequently: true });
-            if (gCtx) {
-              gCtx.drawImage(video, 0, 0, grabW, grabH);
-              const imgData = gCtx.getImageData(0, 0, grabW, grabH);
-              const bundle = buildHomographyBundle(calibration.pointsNorm, grabW, grabH);
-              if (bundle) {
-                tracker.setGeometryContext(
-                  calibration.ringScale,
-                  bundle.parallaxDir,
-                  bundle.perspectiveSkew
-                );
-                const warped = warpFrameToCanonicalRGB(
-                  imgData.data,
-                  grabW,
-                  grabH,
-                  bundle.canonicalToSrc,
-                  warpBufferRef.current
-                );
-                tracker.processCanonicalFrame(warped, performance.now());
-                paintCanonicalLive(warped, turnDetectionsRef.current);
-              }
+      const grabW = 640;
+      const processFrame = () => {
+        if (cancelled) return;
+        const video = videoRef.current;
+        const tracker = trackerRef.current;
+        if (video && video.readyState >= 2 && tracker && calibration) {
+          const grabH = Math.max(
+            240,
+            Math.round((video.videoHeight / Math.max(1, video.videoWidth)) * grabW)
+          );
+          if (!grabCanvasRef.current) grabCanvasRef.current = document.createElement('canvas');
+          const gCanvas = grabCanvasRef.current;
+          if (gCanvas.width !== grabW || gCanvas.height !== grabH) {
+            gCanvas.width = grabW;
+            gCanvas.height = grabH;
+          }
+          const gCtx = gCanvas.getContext('2d', { willReadFrequently: true });
+          if (gCtx) {
+            gCtx.drawImage(video, 0, 0, grabW, grabH);
+            const imgData = gCtx.getImageData(0, 0, grabW, grabH);
+            const bundle = buildHomographyBundle(calibration.pointsNorm, grabW, grabH);
+            if (bundle) {
+              tracker.setGeometryContext(
+                calibration.ringScale,
+                bundle.parallaxDir,
+                bundle.perspectiveSkew
+              );
+              const warped = warpFrameToCanonicalRGB(
+                imgData.data,
+                grabW,
+                grabH,
+                bundle.canonicalToSrc,
+                warpBufferRef.current
+              );
+              tracker.processCanonicalFrame(warped, performance.now());
+              paintCanonicalLive(warped, turnDetectionsRef.current);
             }
           }
-          loopTimer = window.setTimeout(processFrame, 66);
-        };
+        }
+        loopTimer = window.setTimeout(processFrame, 66);
+      };
 
-        loopTimer = window.setTimeout(processFrame, 120);
-      } catch (err) {
-        setCameraError(
-          err instanceof Error ? err.message : 'Nie udało się uruchomić kamery.'
-        );
-      }
+      loopTimer = window.setTimeout(processFrame, 120);
     };
 
-    start();
+    void start();
 
     return () => {
       cancelled = true;
       if (loopTimer !== null) clearTimeout(loopTimer);
-      if (sessionRef.current) {
-        sessionRef.current.stream.getTracks().forEach((t) => t.stop());
-        sessionRef.current = null;
-      }
       wakeLock.release();
     };
-  }, [mode, preferredDeviceId, calibration, paintCanonicalLive]);
+  }, [mode, cameraSession, calibration, paintCanonicalLive]);
 
   // MODE B: Physically Realistic 3D Side-Tripod CV Simulator Initialization
   const rebuildSimulatorBoard = useCallback(
@@ -741,7 +725,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
   }, []);
 
   const handleToggleTorch = async () => {
-    const track = sessionRef.current?.track;
+    const track = cameraSession?.track;
     if (!track) return;
     const next = !torchOn;
     const ok = await applyCameraTrackConstraint(track, { torch: next });
@@ -1203,9 +1187,16 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
           </div>
         </div>
 
-        {cameraError ? (
-          <div style={{ padding: 16 }}>
-            <div className="alert-box">{cameraError}</div>
+        {mode === 'camera' && (cameraError || !cameraSession) ? (
+          <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {cameraError && <div className="alert-box">{cameraError}</div>}
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void onRequestCamera()}
+            >
+              <RefreshCw size={16} /> Włącz kamerę
+            </button>
           </div>
         ) : (
           <div className="vision-stage">
