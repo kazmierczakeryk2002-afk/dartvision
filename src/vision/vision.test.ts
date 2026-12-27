@@ -273,4 +273,62 @@ describe('Multi-system shadow-invariant & low-light dart detection', () => {
       expect(det.score.label).toBe(tc.expected);
     }
   });
+
+  it('rejects false triggers from moving half-board shadows and iPhone AWB/AE color drift, then still detects the next real dart', () => {
+    const cleanBoard = generateSyntheticCanonicalBoard({ lightLevel: 0.48 }, 909);
+    const detected: string[] = [];
+
+    const tracker = new DartVisionTracker({
+      onDartDetected: (d) => detected.push(d.score.label),
+      onPulloutDetected: () => undefined,
+      onReferenceCaptured: () => undefined,
+    });
+
+    tracker.setReferenceDirectly(cleanBoard, {
+      meanLuma: 58,
+      noiseSigma: 6.5,
+      isLowLight: true,
+      sideGradientRatio: 1.25,
+      qualityScore: 72,
+      statusLabel: 'Słabe światło (tryb nocny)',
+      recommendedProfile: 'Słabe światło (tryb nocny) · stacking 10 kl.',
+    });
+
+    // Simulate a person moving in the room: left half darkens by 35% (moving room shadow)
+    // AND iPhone auto-white-balance shifts warmer (R*1.12, G*1.02, B*0.86) + AE brightens +12% — NO DART!
+    const shiftedEmpty = new Float32Array(cleanBoard.length);
+    for (let y = 0; y < 440; y++) {
+      for (let x = 0; x < 440; x++) {
+        const i = (y * 440 + x) * 3;
+        const leftShadow = x < 240 ? 0.65 + (x / 240) * 0.35 : 1.08;
+        shiftedEmpty[i] = Math.min(255, cleanBoard[i] * leftShadow * 1.12);
+        shiftedEmpty[i + 1] = Math.min(255, cleanBoard[i + 1] * leftShadow * 1.02);
+        shiftedEmpty[i + 2] = Math.min(255, cleanBoard[i + 2] * leftShadow * 0.86);
+      }
+    }
+
+    const falseCheck = tracker.evaluateSettledFrame(shiftedEmpty, 1000);
+    expect(falseCheck).toBeNull();
+    expect(detected).toEqual([]);
+
+    // Now throw a real dart into T20 under that SAME shifted lighting -> must detect cleanly!
+    const dart = makeSimulatedDart(polarToCanonical(0, 103), -55, 68, [238, 195, 48]);
+    const shiftedWithDart = renderSimulatedDartsOnBoard(
+      shiftedEmpty,
+      [dart],
+      {
+        lightLevel: 0.48,
+        isoNoise: 2.5,
+        shadowAngleDeg: 35,
+        shadowStrength: 0.5,
+        shadowLengthScale: 1.15,
+        exposureShift: 1.0,
+      },
+      777
+    );
+
+    const realCheck = tracker.evaluateSettledFrame(shiftedWithDart, 2500);
+    expect(realCheck).not.toBeNull();
+    expect(detected).toEqual(['T20']);
+  });
 });

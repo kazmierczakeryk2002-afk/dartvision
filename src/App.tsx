@@ -87,12 +87,12 @@ export const App: React.FC = () => {
             <div className="brand-title">DartVision</div>
             <div className="brand-sub">
               {screen === 'lobby'
-                ? 'Kamera AI · Statyw · iOS & Android'
+                ? 'Licznik darta'
                 : screen === 'calibrate'
-                ? 'Kalibracja perspektywy 4-pkt'
+                ? 'Ustawienie tarczy'
                 : mode === 'camera'
-                ? 'Tryb kamery na żywo'
-                : 'Symulator CV (Cień & Słabe światło)'}
+                ? 'Mecz na żywo'
+                : 'Tryb testowy'}
             </div>
           </div>
         </div>

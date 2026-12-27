@@ -3,8 +3,10 @@ import {
   AlertTriangle,
   ArrowLeft,
   Check,
+  CheckCircle2,
   Flashlight,
   Moon,
+  Move,
   RefreshCw,
   Scan,
   SwitchCamera,
@@ -37,16 +39,12 @@ interface CalibrationViewProps {
 }
 
 const DEFAULT_ANCHORS_NORM: [Point2D, Point2D, Point2D, Point2D] = [
-  { x: 0.45, y: 0.17 }, // 5 | 20
-  { x: 0.81, y: 0.46 }, // 13 | 6
-  { x: 0.55, y: 0.83 }, // 17 | 3
-  { x: 0.19, y: 0.54 }, // 8 | 11
+  { x: 0.45, y: 0.22 },
+  { x: 0.78, y: 0.47 },
+  { x: 0.55, y: 0.78 },
+  { x: 0.22, y: 0.53 },
 ];
 
-/**
- * Compute rendered video sub-rectangle inside a `object-fit: contain` container
- * so calibration touch handles and projected dartboard wires align to the exact pixel.
- */
 function getContainedVideoRect(
   containerW: number,
   containerH: number,
@@ -85,6 +83,7 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   );
   const [ringScale, setRingScale] = useState<number>(initialCalibration?.ringScale ?? 1.0);
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
+  const [manualFineTune, setManualFineTune] = useState(false);
 
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraReady, setCameraReady] = useState(false);
@@ -96,7 +95,44 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   const [nightBoost, setNightBoost] = useState(false);
   const [zoomVal, setZoomVal] = useState(1);
   const [exposureVal, setExposureVal] = useState(0);
-  const [autoMsg, setAutoMsg] = useState<string | null>(null);
+  const [autoStatus, setAutoStatus] = useState<'scanning' | 'locked' | 'manual_needed'>('scanning');
+  const [autoMsg, setAutoMsg] = useState<string>('Szukam tarczy automatycznie...');
+
+  const runAutoDetect = useCallback((): boolean => {
+    const video = videoRef.current;
+    if (!video || video.readyState < 2 || video.videoWidth < 100) return false;
+
+    const w = 640;
+    const h = Math.max(240, Math.round((video.videoHeight / Math.max(1, video.videoWidth)) * w));
+    if (!sampleCanvasRef.current) sampleCanvasRef.current = document.createElement('canvas');
+    const c = sampleCanvasRef.current;
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return false;
+
+    ctx.drawImage(video, 0, 0, w, h);
+    const img = ctx.getImageData(0, 0, w, h);
+    const res = autoDetectDartboard(img.data, w, h);
+    setPointsNorm(res.pointsNorm);
+
+    if (res.autoLocked) {
+      setAutoStatus('locked');
+      setAutoMsg('Tarcza wykryta automatycznie — sprawdź czy siatka leży na drutach i kliknij Zacznij grę.');
+      return true;
+    }
+
+    if (res.confidence >= 0.55) {
+      setAutoStatus('locked');
+      setAutoMsg('Tarcza wykryta. Jeśli siatka wymaga korekty, kliknij „Popraw ręcznie”.');
+      return true;
+    }
+
+    setAutoStatus('manual_needed');
+    setManualFineTune(true);
+    setAutoMsg('Słaba widoczność tarczy — zbliż statyw lub popraw 4 punkty ręcznie.');
+    return false;
+  }, []);
 
   const stopCamera = useCallback(() => {
     if (sessionRef.current) {
@@ -111,6 +147,8 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
       setCameraError(null);
       setCameraReady(false);
       setCameraCaps(null);
+      setAutoStatus('scanning');
+      setAutoMsg('Uruchamiam kamerę i wykrywam tarczę...');
       try {
         const session = await startRearCamera(deviceId);
         sessionRef.current = session;
@@ -141,7 +179,19 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
     return () => stopCamera();
   }, [initCamera, selectedDeviceId, stopCamera]);
 
-  // Draw projected tournament wire grid + draggable handles + 4x touch loupe
+  // Automatically detect the dartboard as soon as camera exposure warms up!
+  useEffect(() => {
+    if (!cameraReady) return;
+    const t1 = window.setTimeout(() => {
+      const ok = runAutoDetect();
+      if (!ok) {
+        window.setTimeout(() => runAutoDetect(), 800);
+      }
+    }, 550);
+    return () => window.clearTimeout(t1);
+  }, [cameraReady, runAutoDetect]);
+
+  // Draw crisp wire overlay (and optional 4 fine-tune handles + 4x loupe)
   useEffect(() => {
     let rafId = 0;
 
@@ -175,7 +225,6 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
       const vh = video?.videoHeight || 720;
       const vRect = getContainedVideoRect(rect.width, rect.height, vw, vh);
 
-      // Compute homography in display coordinates for smooth crisp spider overlay
       const bundle = buildHomographyBundle(pointsNorm, vRect.width, vRect.height);
       if (bundle) {
         const mapPt = (canon: Point2D): Point2D => {
@@ -197,16 +246,15 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
           ctx.stroke();
         };
 
-        // Rings
-        drawRing(BOARD_MM.DOUBLE_OUTER_R, 'rgba(214, 165, 92, 0.92)', 1.8);
-        drawRing(BOARD_MM.DOUBLE_INNER_R, 'rgba(214, 165, 92, 0.55)', 1.1);
-        drawRing(BOARD_MM.TREBLE_OUTER_R, 'rgba(34, 153, 94, 0.85)', 1.4);
-        drawRing(BOARD_MM.TREBLE_INNER_R, 'rgba(34, 153, 94, 0.65)', 1.1);
-        drawRing(BOARD_MM.OUTER_BULL_R, 'rgba(242, 237, 226, 0.8)', 1.2);
-        drawRing(BOARD_MM.INNER_BULL_R, 'rgba(204, 63, 53, 0.95)', 1.4);
+        // Clean high-visibility green/white alignment spider
+        drawRing(BOARD_MM.DOUBLE_OUTER_R, 'rgba(30, 168, 97, 0.95)', 2);
+        drawRing(BOARD_MM.DOUBLE_INNER_R, 'rgba(30, 168, 97, 0.5)', 1.1);
+        drawRing(BOARD_MM.TREBLE_OUTER_R, 'rgba(30, 168, 97, 0.85)', 1.4);
+        drawRing(BOARD_MM.TREBLE_INNER_R, 'rgba(30, 168, 97, 0.55)', 1.1);
+        drawRing(BOARD_MM.OUTER_BULL_R, 'rgba(255, 255, 255, 0.85)', 1.2);
+        drawRing(BOARD_MM.INNER_BULL_R, 'rgba(224, 69, 61, 0.95)', 1.5);
 
-        // 20 radial wires
-        ctx.strokeStyle = 'rgba(242, 237, 226, 0.36)';
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.38)';
         ctx.lineWidth = 1;
         for (let s = 0; s < 20; s++) {
           const wireAngle = s * 18 - 9;
@@ -218,82 +266,78 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
           ctx.stroke();
         }
 
-        // Cardinal sector labels (20, 6, 3, 11) so user immediately confirms orientation!
+        // Cardinal numbers (20, 6, 3, 11) so user confirms orientation at a glance
         const cardinal = [
           { label: '20', deg: 0 },
           { label: '6', deg: 90 },
           { label: '3', deg: 180 },
           { label: '11', deg: 270 },
         ];
-        ctx.font = '700 13px "Space Grotesk", sans-serif';
+        ctx.font = '700 12px "Plus Jakarta Sans", -apple-system, sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         for (const c of cardinal) {
           const pt = mapPt(polarToCanonical(c.deg, 192 * ringScale));
-          ctx.fillStyle = 'rgba(13, 16, 15, 0.8)';
+          ctx.fillStyle = 'rgba(15, 17, 20, 0.82)';
           ctx.beginPath();
-          ctx.arc(pt.x, pt.y, 12, 0, Math.PI * 2);
+          ctx.arc(pt.x, pt.y, 11, 0, Math.PI * 2);
           ctx.fill();
-          ctx.fillStyle = '#f2ede2';
+          ctx.fillStyle = '#ffffff';
           ctx.fillText(c.label, pt.x, pt.y);
         }
 
-        // Bullseye crosshair dot
         const centerPt = mapPt({ x: WARP_CENTER, y: WARP_CENTER });
-        ctx.fillStyle = '#cc3f35';
+        ctx.fillStyle = '#e0453d';
         ctx.beginPath();
         ctx.arc(centerPt.x, centerPt.y, 3, 0, Math.PI * 2);
         ctx.fill();
       }
 
-      // Draw 4 draggable calibration handles
-      pointsNorm.forEach((p, idx) => {
-        const hx = vRect.left + p.x * vRect.width;
-        const hy = vRect.top + p.y * vRect.height;
-        const isDrag = draggingIdx === idx;
-        const anchor = CALIBRATION_ANCHORS[idx];
+      // Show sleek draggable handles ONLY when manual fine-tune is enabled (no visual clutter!)
+      if (manualFineTune) {
+        pointsNorm.forEach((p, idx) => {
+          const hx = vRect.left + p.x * vRect.width;
+          const hy = vRect.top + p.y * vRect.height;
+          const isDrag = draggingIdx === idx;
+          const anchor = CALIBRATION_ANCHORS[idx];
 
-        ctx.beginPath();
-        ctx.arc(hx, hy, isDrag ? 22 : 16, 0, Math.PI * 2);
-        ctx.fillStyle = isDrag ? 'rgba(214, 165, 92, 0.28)' : 'rgba(13, 16, 15, 0.55)';
-        ctx.fill();
-        ctx.lineWidth = isDrag ? 2.5 : 2;
-        ctx.strokeStyle = isDrag ? '#f2ede2' : '#d6a55c';
-        ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(hx, hy, isDrag ? 18 : 13, 0, Math.PI * 2);
+          ctx.fillStyle = isDrag ? 'rgba(30, 168, 97, 0.35)' : 'rgba(15, 17, 20, 0.65)';
+          ctx.fill();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = isDrag ? '#ffffff' : '#1ea861';
+          ctx.stroke();
 
-        // Precision crosshair inside handle
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.moveTo(hx - 7, hy);
-        ctx.lineTo(hx + 7, hy);
-        ctx.moveTo(hx, hy - 7);
-        ctx.lineTo(hx, hy + 7);
-        ctx.stroke();
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(hx - 5, hy);
+          ctx.lineTo(hx + 5, hy);
+          ctx.moveTo(hx, hy - 5);
+          ctx.lineTo(hx, hy + 5);
+          ctx.stroke();
 
-        // Anchor pill label
-        ctx.font = '600 11px "JetBrains Mono", monospace';
-        const txt = anchor.shortLabel;
-        const tw = ctx.measureText(txt).width + 12;
-        const lx = hx - tw * 0.5;
-        const ly = hy - 34;
-        ctx.fillStyle = 'rgba(13, 16, 15, 0.88)';
-        ctx.beginPath();
-        ctx.roundRect(lx, ly, tw, 18, 6);
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(214, 165, 92, 0.6)';
-        ctx.lineWidth = 1;
-        ctx.stroke();
-        ctx.fillStyle = '#d6a55c';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(txt, hx, ly + 9.5);
-      });
+          ctx.font = '700 10px "Plus Jakarta Sans", -apple-system, sans-serif';
+          const txt = anchor.shortLabel;
+          const tw = ctx.measureText(txt).width + 10;
+          const lx = hx - tw * 0.5;
+          const ly = hy - 28;
+          ctx.fillStyle = 'rgba(15, 17, 20, 0.88)';
+          ctx.beginPath();
+          ctx.roundRect(lx, ly, tw, 16, 5);
+          ctx.fill();
+          ctx.fillStyle = '#f5f7fa';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(txt, hx, ly + 8.5);
+        });
+      }
 
       ctx.restore();
 
-      // Update 4x Magnifying Loupe while dragging a handle!
-      if (draggingIdx !== null && loupeRef.current && video && video.readyState >= 2) {
+      // 4x Magnifying Loupe while dragging a handle
+      if (manualFineTune && draggingIdx !== null && loupeRef.current && video && video.readyState >= 2) {
         const lCanvas = loupeRef.current;
         const lCtx = lCanvas.getContext('2d');
         if (lCtx) {
@@ -313,18 +357,14 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
             lCanvas.width,
             lCanvas.height
           );
-          // Center crosshair on loupe
           const mid = lCanvas.width * 0.5;
-          lCtx.strokeStyle = '#d6a55c';
+          lCtx.strokeStyle = '#1ea861';
           lCtx.lineWidth = 1.5;
           lCtx.beginPath();
-          lCtx.moveTo(mid - 20, mid);
-          lCtx.lineTo(mid + 20, mid);
-          lCtx.moveTo(mid, mid - 20);
-          lCtx.lineTo(mid, mid + 20);
-          lCtx.stroke();
-          lCtx.beginPath();
-          lCtx.arc(mid, mid, 5, 0, Math.PI * 2);
+          lCtx.moveTo(mid - 18, mid);
+          lCtx.lineTo(mid + 18, mid);
+          lCtx.moveTo(mid, mid - 18);
+          lCtx.lineTo(mid, mid + 18);
           lCtx.stroke();
         }
       }
@@ -334,7 +374,7 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
 
     rafId = requestAnimationFrame(renderOverlay);
     return () => cancelAnimationFrame(rafId);
-  }, [pointsNorm, ringScale, draggingIdx]);
+  }, [pointsNorm, ringScale, draggingIdx, manualFineTune]);
 
   const pointerToNorm = (clientX: number, clientY: number): Point2D | null => {
     const canvas = overlayRef.current;
@@ -353,10 +393,11 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!manualFineTune) return;
     const pt = pointerToNorm(e.clientX, e.clientY);
     if (!pt) return;
     let bestIdx = -1;
-    let bestDist = 0.09; // generous touch hit radius
+    let bestDist = 0.095;
     pointsNorm.forEach((p, idx) => {
       const d = Math.hypot(p.x - pt.x, p.y - pt.y);
       if (d < bestDist) {
@@ -392,35 +433,6 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
     }
   };
 
-  const handleAutoDetect = () => {
-    const video = videoRef.current;
-    if (!video || video.readyState < 2) return;
-
-    const w = 640;
-    const h = Math.max(240, Math.round((video.videoHeight / Math.max(1, video.videoWidth)) * w));
-    if (!sampleCanvasRef.current) sampleCanvasRef.current = document.createElement('canvas');
-    const c = sampleCanvasRef.current;
-    c.width = w;
-    c.height = h;
-    const ctx = c.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return;
-
-    ctx.drawImage(video, 0, 0, w, h);
-    const img = ctx.getImageData(0, 0, w, h);
-    const res = autoDetectDartboard(img.data, w, h);
-    setPointsNorm(res.pointsNorm);
-
-    if (res.confidence >= 0.65) {
-      setAutoMsg(
-        `Wykryto tarczę (${Math.round(res.confidence * 100)}%). Dociągnij delikatnie 4 punkty z lupą.`
-      );
-    } else {
-      setAutoMsg(
-        'Słaby kontrast tarczy — przeciągnij ręcznie 4 punkty na skrzyżowania zewnętrznego podwójnego drutu.'
-      );
-    }
-  };
-
   const handleToggleTorch = async () => {
     const track = sessionRef.current?.track;
     if (!track) return;
@@ -451,14 +463,12 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
   const caps = cameraCaps;
 
   return (
-    <main className="cal-container">
+    <main className="cal-container" style={{ paddingBottom: 'calc(64px + env(safe-area-inset-bottom, 0px))' }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
         <div>
-          <h1 style={{ fontSize: '1.25rem' }}>Kalibracja tarczy na statywie (z przodu lub z boku)</h1>
+          <h1 style={{ fontSize: '1.15rem' }}>Ustawienie kamery</h1>
           <p style={{ margin: '2px 0 0', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-            Możesz ustawić statyw z boku tarczy (30°–50° z lewej lub prawej). Ustaw 4 znaczniki na
-            skrzyżowaniach zewnętrznego drutu podwójnych pól:
-            <strong style={{ color: 'var(--accent-brass)' }}> 5|20, 13|6, 17|3, 8|11</strong> — homografia 3D sama skoryguje kąt.
+            Skieruj aparat na tarczę — siatka dopasuje się automatycznie.
           </p>
         </div>
         <button type="button" className="btn btn-secondary btn-sm" onClick={onCancel}>
@@ -472,18 +482,14 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
             <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
             <div>
               <strong>Brak dostępu do kamery:</strong> {cameraError}
-              <div style={{ marginTop: 4, opacity: 0.85 }}>
-                Na telefonie iPhone/Android kamera wymaga połączenia HTTPS (lub localhost) oraz zgody
-                na użycie aparatu. Możesz też przetestować silnik wizyjny w Symulatorze CV.
-              </div>
             </div>
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
             <button type="button" className="btn btn-primary" onClick={() => initCamera(selectedDeviceId)}>
               <RefreshCw size={16} /> Spróbuj ponownie
             </button>
-            <button type="button" className="btn btn-brass" onClick={onSwitchToSimulator}>
-              Otwórz Symulator CV (Test cienia i światła)
+            <button type="button" className="btn btn-secondary" onClick={onSwitchToSimulator}>
+              Tryb testowy
             </button>
           </div>
         </div>
@@ -505,36 +511,87 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
               onPointerUp={handlePointerUp}
               onPointerCancel={handlePointerUp}
             />
-            {draggingIdx !== null && (
-              <div className="cal-loupe">
+            {manualFineTune && draggingIdx !== null && (
+              <div className="cal-loupe" style={{ borderColor: 'var(--accent-emerald)' }}>
                 <canvas ref={loupeRef} width={132} height={132} style={{ width: '100%', height: '100%' }} />
-                <span className="cal-loupe-label">
+                <span className="cal-loupe-label" style={{ color: '#fff' }}>
                   4× {CALIBRATION_ANCHORS[draggingIdx].shortLabel}
                 </span>
               </div>
             )}
           </div>
 
-          {autoMsg && <div className="info-box">{autoMsg}</div>}
+          {/* Primary CTA directly under camera stage — never hidden behind Safari bar! */}
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              padding: '10px 12px',
+              borderRadius: 'var(--radius-md)',
+              background:
+                autoStatus === 'locked'
+                  ? 'var(--accent-emerald-dim)'
+                  : 'var(--bg-surface)',
+              border: `1px solid ${
+                autoStatus === 'locked' ? 'rgba(30, 168, 97, 0.4)' : 'var(--border-subtle)'
+              }`,
+              fontSize: '0.82rem',
+            }}
+          >
+            {autoStatus === 'locked' ? (
+              <CheckCircle2 size={17} color="#1ea861" style={{ flexShrink: 0 }} />
+            ) : (
+              <Scan size={17} color="#9ba3af" style={{ flexShrink: 0 }} />
+            )}
+            <span>{autoMsg}</span>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 8 }}>
+            <button
+              type="button"
+              id="btn-confirm-calibration"
+              className="btn btn-primary btn-lg"
+              disabled={!cameraReady}
+              onClick={() => {
+                stopCamera();
+                onComplete(
+                  {
+                    pointsNorm,
+                    ringScale,
+                    timestamp: Date.now(),
+                  },
+                  selectedDeviceId
+                );
+              }}
+            >
+              <Check size={19} /> Zacznij grę
+            </button>
+
+            <button
+              type="button"
+              id="btn-auto-detect-board"
+              className="btn btn-secondary btn-lg"
+              disabled={!cameraReady}
+              title="Wykryj tarczę ponownie"
+              onClick={() => runAutoDetect()}
+            >
+              <Scan size={18} /> Auto
+            </button>
+          </div>
 
           <div className="cal-toolbar">
             <button
               type="button"
-              id="btn-auto-detect-board"
-              className="btn btn-brass btn-sm"
-              disabled={!cameraReady}
-              onClick={handleAutoDetect}
+              className={`btn btn-sm ${manualFineTune ? 'btn-brass' : 'btn-secondary'}`}
+              onClick={() => setManualFineTune((v) => !v)}
             >
-              <Scan size={15} /> Auto-wykryj tarczę
+              <Move size={14} /> {manualFineTune ? 'Ukryj 4 punkty' : 'Popraw ręcznie (opcjonalnie)'}
             </button>
 
             {devices.length > 1 && (
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={handleSwitchLens}
-              >
-                <SwitchCamera size={15} /> Obiektyw ({devices.length})
+              <button type="button" className="btn btn-secondary btn-sm" onClick={handleSwitchLens}>
+                <SwitchCamera size={14} /> Obiektyw
               </button>
             )}
 
@@ -544,7 +601,7 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
                 className={`btn btn-sm ${torchOn ? 'btn-brass' : 'btn-secondary'}`}
                 onClick={handleToggleTorch}
               >
-                <Flashlight size={15} /> {torchOn ? 'Latarka WŁ.' : 'Latarka'}
+                <Flashlight size={14} /> Latarka
               </button>
             )}
 
@@ -553,80 +610,66 @@ export const CalibrationView: React.FC<CalibrationViewProps> = ({
               className={`btn btn-sm ${nightBoost ? 'btn-brass' : 'btn-secondary'}`}
               onClick={() => setNightBoost((v) => !v)}
             >
-              <Moon size={15} /> {nightBoost ? 'Podgląd nocny WŁ.' : 'Podgląd nocny'}
+              <Moon size={14} /> Jaśniejszy podgląd
             </button>
           </div>
 
-          <div className="cal-sliders">
-            {caps?.zoomRange && (
-              <label className="slider-field">
-                <div className="slider-head">
-                  <span>Zoom kamery</span>
-                  <span className="mono">{zoomVal.toFixed(1)}×</span>
-                </div>
-                <input
-                  type="range"
-                  min={caps.zoomRange.min}
-                  max={Math.min(4, caps.zoomRange.max)}
-                  step={caps.zoomRange.step || 0.1}
-                  value={zoomVal}
-                  onChange={(e) => handleZoomChange(parseFloat(e.target.value))}
-                />
-              </label>
-            )}
+          {(manualFineTune || caps?.zoomRange || caps?.exposureRange) && (
+            <div className="cal-sliders">
+              {caps?.zoomRange && (
+                <label className="slider-field">
+                  <div className="slider-head">
+                    <span>Zoom</span>
+                    <span className="tabular">{zoomVal.toFixed(1)}×</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={caps.zoomRange.min}
+                    max={Math.min(4, caps.zoomRange.max)}
+                    step={caps.zoomRange.step || 0.1}
+                    value={zoomVal}
+                    onChange={(e) => handleZoomChange(parseFloat(e.target.value))}
+                  />
+                </label>
+              )}
 
-            {caps?.exposureRange && (
-              <label className="slider-field">
-                <div className="slider-head">
-                  <span>Ekspozycja (słabe światło)</span>
-                  <span className="mono">{exposureVal > 0 ? `+${exposureVal.toFixed(1)}` : exposureVal.toFixed(1)} EV</span>
-                </div>
-                <input
-                  type="range"
-                  min={caps.exposureRange.min}
-                  max={caps.exposureRange.max}
-                  step={caps.exposureRange.step || 0.25}
-                  value={exposureVal}
-                  onChange={(e) => handleExposureChange(parseFloat(e.target.value))}
-                />
-              </label>
-            )}
+              {caps?.exposureRange && (
+                <label className="slider-field">
+                  <div className="slider-head">
+                    <span>Ekspozycja</span>
+                    <span className="tabular">
+                      {exposureVal > 0 ? `+${exposureVal.toFixed(1)}` : exposureVal.toFixed(1)} EV
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={caps.exposureRange.min}
+                    max={caps.exposureRange.max}
+                    step={caps.exposureRange.step || 0.25}
+                    value={exposureVal}
+                    onChange={(e) => handleExposureChange(parseFloat(e.target.value))}
+                  />
+                </label>
+              )}
 
-            <label className="slider-field">
-              <div className="slider-head">
-                <span>Korekta średnicy pierścieni</span>
-                <span className="mono">{Math.round(ringScale * 100)}%</span>
-              </div>
-              <input
-                type="range"
-                min={0.94}
-                max={1.06}
-                step={0.005}
-                value={ringScale}
-                onChange={(e) => setRingScale(parseFloat(e.target.value))}
-              />
-            </label>
-          </div>
-
-          <button
-            type="button"
-            id="btn-confirm-calibration"
-            className="btn btn-primary btn-lg"
-            disabled={!cameraReady}
-            onClick={() => {
-              stopCamera();
-              onComplete(
-                {
-                  pointsNorm,
-                  ringScale,
-                  timestamp: Date.now(),
-                },
-                selectedDeviceId
-              );
-            }}
-          >
-            <Check size={19} /> Zatwierdź kalibrację i rozpocznij grę
-          </button>
+              {manualFineTune && (
+                <label className="slider-field">
+                  <div className="slider-head">
+                    <span>Rozmiar siatki</span>
+                    <span className="tabular">{Math.round(ringScale * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.94}
+                    max={1.06}
+                    step={0.005}
+                    value={ringScale}
+                    onChange={(e) => setRingScale(parseFloat(e.target.value))}
+                  />
+                </label>
+              )}
+            </div>
+          )}
         </>
       )}
     </main>

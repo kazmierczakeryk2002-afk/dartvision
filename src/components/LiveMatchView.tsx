@@ -14,7 +14,6 @@ import {
   Settings2,
   SkipForward,
   SlidersHorizontal,
-  Sparkles,
   Target,
   Trophy,
   Undo2,
@@ -1096,22 +1095,29 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
       </section>
 
       {/* RIGHT COLUMN: LIVE VISION + ONE-TAP CONDITION CALIBRATOR + KEYPAD/BOARD */}
-      <section className="vision-panel" aria-label="Podgląd wizyjny i detekcja">
-        {/* Prominent One-Tap Room Condition Calibrator Bar */}
+      <section className="vision-panel" aria-label="Podgląd kamery i tarcza">
         <div className="calibrate-bar">
-          <div className="calibrate-profile-text">
-            <Sparkles size={14} color="#22995e" />
-            <span>
-              Profil: <strong>{telemetry.lighting.recommendedProfile}</strong>
-            </span>
-          </div>
+          <span className="status-badge">
+            <span
+              className={`status-dot ${
+                telemetry.state === 'MOTION' || telemetry.state === 'STABILIZING'
+                  ? 'motion'
+                  : telemetry.state === 'WAIT_PULLOUT'
+                  ? 'pullout'
+                  : telemetry.lighting.isLowLight
+                  ? 'lowlight'
+                  : ''
+              }`}
+            />
+            {stateBadgeText[telemetry.state]}
+          </span>
           <button
             type="button"
             id="btn-calibrate-conditions"
             className="btn btn-primary btn-sm"
             onClick={handleCalibrateConditions}
           >
-            <RefreshCw size={13} /> Kalibruj warunki (Światło / Cień)
+            <RefreshCw size={13} /> Kalibruj światło
           </button>
         </div>
 
@@ -1139,7 +1145,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
               }}
             >
               <Eye size={13} style={{ verticalAlign: '-2px', marginRight: 4 }} />
-              Cień / CV
+              Diagnostyka
             </button>
             <button
               type="button"
@@ -1188,7 +1194,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
               type="button"
               id="btn-toggle-cv-drawer"
               className={`btn-icon ${showCvDrawer ? 'active' : ''}`}
-              title="Ręczne strojenie detekcji"
+              title="Ustawienia detekcji"
               aria-label="Otwórz ustawienia detekcji"
               onClick={() => setShowCvDrawer((v) => !v)}
             >
@@ -1229,8 +1235,8 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
                 onPickScore={handlePickManualScore}
                 caption={
                   editingSlot !== null
-                    ? `Dotknij właściwe pole na tarczy, aby poprawić Lotkę #${editingSlot + 1}`
-                    : 'Dotknij pole na tarczy, aby ręcznie dodać rzut lub skorygować wynik'
+                    ? `Dotknij pole, aby poprawić Lotkę #${editingSlot + 1}`
+                    : 'Dotknij pole na tarczy, aby dodać lub poprawić rzut'
                 }
               />
             )}
@@ -1240,39 +1246,35 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
                 onPickScore={handlePickManualScore}
                 caption={
                   editingSlot !== null
-                    ? `Wybierz właściwy wynik dla Lotki #${editingSlot + 1}`
-                    : 'Szybka klawiatura (jak w Dart Counter) — kliknij wynik lub popraw lotkę'
+                    ? `Wybierz wynik dla Lotki #${editingSlot + 1}`
+                    : 'Szybka klawiatura — kliknij wynik'
                 }
               />
             )}
           </div>
         )}
 
-        {activeTab === 'diagnostic' && (
-          <div
-            style={{
-              display: 'flex',
-              flexWrap: 'wrap',
-              gap: 12,
-              padding: '7px 12px',
-              background: 'rgba(13, 16, 15, 0.85)',
-              borderTop: '1px solid var(--border-subtle)',
-              fontSize: '0.73rem',
-              color: 'var(--text-secondary)',
-            }}
-          >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <span className="chip-dot" style={{ background: '#4ca3dd' }} />
-              Odrzucony cień lampki
-            </span>
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <span className="chip-dot" style={{ background: '#2ee676' }} />
-              Wykryta lotka (4 kanały)
-            </span>
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <span className="chip-dot" style={{ background: '#ff6b61' }} />
-              Grot (paralaksa 3D + zwężenie)
-            </span>
+        {/* Technical shadow & confidence telemetry only shown when inspecting Diagnostyka or Simulator */}
+        {(activeTab === 'diagnostic' || mode === 'simulator') && (
+          <div className="vision-status-bar">
+            <div className="telemetry-row">
+              <span className="telemetry-chip">
+                Światło: <strong>{telemetry.lighting.statusLabel}</strong>
+              </span>
+              <span className="telemetry-chip shadow">
+                Odrzucony cień: <strong>{telemetry.lastShadowPixelsRejected} px</strong>
+              </span>
+              {telemetry.perspectiveSkew > 0.03 && (
+                <span className="telemetry-chip">
+                  Kąt 3D: <strong>Aktywny</strong>
+                </span>
+              )}
+              {telemetry.lastConfidence > 0 && (
+                <span className="telemetry-chip">
+                  Pewność: <strong>{Math.round(telemetry.lastConfidence * 100)}%</strong>
+                </span>
+              )}
+            </div>
           </div>
         )}
 
@@ -1490,43 +1492,6 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
             </div>
           </div>
         )}
-
-        {/* Telemetry Status Bar */}
-        <div className="vision-status-bar">
-          <span className="status-badge">
-            <span
-              className={`status-dot ${
-                telemetry.state === 'MOTION' || telemetry.state === 'STABILIZING'
-                  ? 'motion'
-                  : telemetry.state === 'WAIT_PULLOUT'
-                  ? 'pullout'
-                  : telemetry.lighting.isLowLight
-                  ? 'lowlight'
-                  : ''
-              }`}
-            />
-            {stateBadgeText[telemetry.state]}
-          </span>
-
-          <div className="telemetry-row">
-            <span className="telemetry-chip">
-              Światło: <strong>{telemetry.lighting.statusLabel}</strong>
-            </span>
-            <span className="telemetry-chip shadow">
-              Odrzucony cień: <strong>{telemetry.lastShadowPixelsRejected} px</strong>
-            </span>
-            {telemetry.perspectiveSkew > 0.03 && (
-              <span className="telemetry-chip">
-                Kąt 3D: <strong>Aktywny</strong>
-              </span>
-            )}
-            {telemetry.lastConfidence > 0 && (
-              <span className="telemetry-chip">
-                Pewność: <strong>{Math.round(telemetry.lastConfidence * 100)}%</strong>
-              </span>
-            )}
-          </div>
-        </div>
 
         {lastBanner && (
           <div

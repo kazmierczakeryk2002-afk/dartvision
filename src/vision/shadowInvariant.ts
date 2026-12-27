@@ -211,26 +211,35 @@ export class FrameStacker {
 }
 
 /**
- * Compute fast motion energy between two consecutive canonical RGB frames.
- * Used to detect thrown darts / player hands and wait until the board is still.
+ * Exposure-invariant frame-to-frame motion detector.
+ * First removes global brightness shift (iPhone AE/AWB breathing!) before measuring
+ * localized pixel motion, so camera exposure adjustments NEVER trigger false "Wykryto ruch...".
  */
 export function computeMotionEnergy(prevRGB: Float32Array, currRGB: Float32Array): {
   meanAbsDiff: number;
   changedFraction: number;
 } {
+  const count = EXPOSURE_SAMPLE_INDICES.length;
+  let sumPrev = 0;
+  let sumCurr = 0;
+  for (let s = 0; s < count; s++) {
+    const i = EXPOSURE_SAMPLE_INDICES[s] * 3;
+    sumPrev += prevRGB[i] + prevRGB[i + 1] + prevRGB[i + 2];
+    sumCurr += currRGB[i] + currRGB[i + 1] + currRGB[i + 2];
+  }
+  const gain = sumCurr > 100 ? Math.max(0.65, Math.min(1.55, sumPrev / sumCurr)) : 1.0;
+
   let diffSum = 0;
   let changed = 0;
-  const count = EXPOSURE_SAMPLE_INDICES.length;
   for (let s = 0; s < count; s++) {
-    const p = EXPOSURE_SAMPLE_INDICES[s];
-    const i = p * 3;
+    const i = EXPOSURE_SAMPLE_INDICES[s] * 3;
     const d =
-      (Math.abs(currRGB[i] - prevRGB[i]) +
-        Math.abs(currRGB[i + 1] - prevRGB[i + 1]) +
-        Math.abs(currRGB[i + 2] - prevRGB[i + 2])) *
+      (Math.abs(currRGB[i] * gain - prevRGB[i]) +
+        Math.abs(currRGB[i + 1] * gain - prevRGB[i + 1]) +
+        Math.abs(currRGB[i + 2] * gain - prevRGB[i + 2])) *
       0.3333;
     diffSum += d;
-    if (d > 11) changed++;
+    if (d > 14) changed++;
   }
   return {
     meanAbsDiff: count > 0 ? diffSum / count : 0,
@@ -238,55 +247,129 @@ export function computeMotionEnergy(prevRGB: Float32Array, currRGB: Float32Array
   };
 }
 
+const GRID_N = 8;
+const TILE_SIZE = WARP_SIZE / GRID_N; // 55 mm per tile (much larger than a 6mm dart barrel!)
+
 /**
- * Robust per-channel exposure normalization:
- * Estimates global multiplicative gain per R/G/B channel using the median of
- * per-pixel ratios across the board (so a single dart + its shadow occupying
- * <5% of the board cannot bias the median!). Eliminates phone auto-exposure drift.
+ * Local 8x8 Block-Wise Illumination & White-Balance Normalization:
+ *  1. Computes global median R/G/B gain across the board.
+ *  2. Computes per-tile (55x55 mm) median R/G/B gains across an 8x8 grid.
+ *     Because a dart barrel occupies <6% of a 55x55 mm tile, the tile median is
+ *     100% immune to the dart while smoothly canceling ANY uneven lamp shadow shift,
+ *     passing player shadow, or iPhone AE/AWB color drift across the board!
+ *  3. Bilinearly interpolates the 8x8 gain field across every pixel of the board.
  */
 export function normalizeExposureToRef(
   currRGB: Float32Array,
   refRGB: Float32Array
 ): { normalized: Float32Array; gains: [number, number, number]; meanLuma: number } {
-  const ratiosR: number[] = [];
-  const ratiosG: number[] = [];
-  const ratiosB: number[] = [];
+  const globalR: number[] = [];
+  const globalG: number[] = [];
+  const globalB: number[] = [];
   let lumaSum = 0;
 
   for (let s = 0; s < EXPOSURE_SAMPLE_INDICES.length; s++) {
     const p = EXPOSURE_SAMPLE_INDICES[s];
     const i = p * 3;
-    const rr = refRGB[i];
-    const rg = refRGB[i + 1];
-    const rb = refRGB[i + 2];
-    const cr = currRGB[i];
-    const cg = currRGB[i + 1];
-    const cb = currRGB[i + 2];
+    const rr = refRGB[i], rg = refRGB[i + 1], rb = refRGB[i + 2];
+    const cr = currRGB[i], cg = currRGB[i + 1], cb = currRGB[i + 2];
     lumaSum += 0.299 * cr + 0.587 * cg + 0.114 * cb;
 
-    // Only use reasonably lit pixels to avoid divide-by-noise in pure black segments
-    if (rr > 24 && cr > 14) ratiosR.push(rr / cr);
-    if (rg > 24 && cg > 14) ratiosG.push(rg / cg);
-    if (rb > 24 && cb > 14) ratiosB.push(rb / cb);
+    if (rr > 20 && cr > 12) globalR.push(rr / cr);
+    if (rg > 20 && cg > 12) globalG.push(rg / cg);
+    if (rb > 20 && cb > 12) globalB.push(rb / cb);
   }
 
-  const median = (arr: number[]): number => {
-    if (arr.length < 16) return 1.0;
+  const medianClamped = (arr: number[], fallback: number, lo = 0.5, hi = 2.0): number => {
+    if (arr.length < 12) return fallback;
     arr.sort((a, b) => a - b);
     const med = arr[Math.floor(arr.length * 0.5)];
-    return Math.max(0.55, Math.min(1.85, med));
+    return Math.max(lo, Math.min(hi, med));
   };
 
-  const gR = median(ratiosR);
-  const gG = median(ratiosG);
-  const gB = median(ratiosB);
+  const gR = medianClamped(globalR, 1.0, 0.52, 1.92);
+  const gG = medianClamped(globalG, 1.0, 0.52, 1.92);
+  const gB = medianClamped(globalB, 1.0, 0.52, 1.92);
 
+  // Build 8x8 local tile gain grid (blended slightly toward global gain for stability)
+  const tileR = new Float32Array(GRID_N * GRID_N);
+  const tileG = new Float32Array(GRID_N * GRID_N);
+  const tileB = new Float32Array(GRID_N * GRID_N);
+
+  for (let ty = 0; ty < GRID_N; ty++) {
+    const y0 = Math.floor(ty * TILE_SIZE);
+    const y1 = Math.min(WARP_SIZE, Math.floor((ty + 1) * TILE_SIZE));
+    for (let tx = 0; tx < GRID_N; tx++) {
+      const x0 = Math.floor(tx * TILE_SIZE);
+      const x1 = Math.min(WARP_SIZE, Math.floor((tx + 1) * TILE_SIZE));
+
+      const lr: number[] = [];
+      const lg: number[] = [];
+      const lb: number[] = [];
+
+      for (let y = y0; y < y1; y += 3) {
+        const row = y * WARP_SIZE;
+        for (let x = x0; x < x1; x += 3) {
+          const p = row + x;
+          if (!BOARD_ROI_MASK[p]) continue;
+          const i = p * 3;
+          const rr = refRGB[i], rg = refRGB[i + 1], rb = refRGB[i + 2];
+          const cr = currRGB[i], cg = currRGB[i + 1], cb = currRGB[i + 2];
+          if (rr > 18 && cr > 10) lr.push(rr / cr);
+          if (rg > 18 && cg > 10) lg.push(rg / cg);
+          if (rb > 18 && cb > 10) lb.push(rb / cb);
+        }
+      }
+
+      const idx = ty * GRID_N + tx;
+      // Local tile median bounded within +/- 38% of global gain to prevent over-correcting large objects
+      const locR = medianClamped(lr, gR, gR * 0.62, gR * 1.38);
+      const locG = medianClamped(lg, gG, gG * 0.62, gG * 1.38);
+      const locB = medianClamped(lb, gB, gB * 0.62, gB * 1.38);
+
+      // 72% local + 28% global smoothly removes gradual moving shadows & uneven AWB without washing out darts
+      tileR[idx] = locR * 0.72 + gR * 0.28;
+      tileG[idx] = locG * 0.72 + gG * 0.28;
+      tileB[idx] = locB * 0.72 + gB * 0.28;
+    }
+  }
+
+  // Bilinearly apply the 8x8 local gain field across every canonical pixel
   const normalized = new Float32Array(N_PIXELS * 3);
-  for (let p = 0; p < N_PIXELS; p++) {
-    const i = p * 3;
-    normalized[i] = Math.min(255, currRGB[i] * gR);
-    normalized[i + 1] = Math.min(255, currRGB[i + 1] * gG);
-    normalized[i + 2] = Math.min(255, currRGB[i + 2] * gB);
+  for (let y = 0; y < WARP_SIZE; y++) {
+    const fy = (y + 0.5) / TILE_SIZE - 0.5;
+    const ty0 = Math.max(0, Math.min(GRID_N - 1, Math.floor(fy)));
+    const ty1 = Math.max(0, Math.min(GRID_N - 1, ty0 + 1));
+    const wy = Math.max(0, Math.min(1, fy - ty0));
+    const iwy = 1 - wy;
+    const row = y * WARP_SIZE;
+
+    for (let x = 0; x < WARP_SIZE; x++) {
+      const fx = (x + 0.5) / TILE_SIZE - 0.5;
+      const tx0 = Math.max(0, Math.min(GRID_N - 1, Math.floor(fx)));
+      const tx1 = Math.max(0, Math.min(GRID_N - 1, tx0 + 1));
+      const wx = Math.max(0, Math.min(1, fx - tx0));
+      const iwx = 1 - wx;
+
+      const w00 = iwx * iwy;
+      const w10 = wx * iwy;
+      const w01 = iwx * wy;
+      const w11 = wx * wy;
+
+      const k00 = ty0 * GRID_N + tx0;
+      const k10 = ty0 * GRID_N + tx1;
+      const k01 = ty1 * GRID_N + tx0;
+      const k11 = ty1 * GRID_N + tx1;
+
+      const mR = tileR[k00] * w00 + tileR[k10] * w10 + tileR[k01] * w01 + tileR[k11] * w11;
+      const mG = tileG[k00] * w00 + tileG[k10] * w10 + tileG[k01] * w01 + tileG[k11] * w11;
+      const mB = tileB[k00] * w00 + tileB[k10] * w10 + tileB[k01] * w01 + tileB[k11] * w11;
+
+      const i = (row + x) * 3;
+      normalized[i] = Math.min(255, currRGB[i] * mR);
+      normalized[i + 1] = Math.min(255, currRGB[i + 1] * mG);
+      normalized[i + 2] = Math.min(255, currRGB[i + 2] * mB);
+    }
   }
 
   return {

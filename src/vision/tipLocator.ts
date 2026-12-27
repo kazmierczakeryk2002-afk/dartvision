@@ -313,10 +313,37 @@ export function locateDartTip(
   const ringScale = options.ringScale ?? 1.0;
 
   const binary = buildCleanBinaryMask(confidence, gradInnovation, threshold);
+
+  // Guard 1: Board-wide lighting/camera-bump guard!
+  // A single dart changes at most ~6.5% of the board (~12,500 px). If >14% of the board
+  // lit up simultaneously, it's a room light switch, passing person, or bumped tripod — NEVER a dart!
+  let totalBinaryPx = 0;
+  for (let i = 0; i < binary.length; i++) totalBinaryPx += binary[i];
+  if (totalBinaryPx < 48 || totalBinaryPx > 19500) return null;
+
   const components = extractComponents(binary, confidence);
   const dart = mergeDartFragments(components, options.parallaxDir);
 
   if (!dart) return null;
+
+  // Guard 2: Spatial concentration guard!
+  // A real dart produces ONE localized object (capturing >= 50% of all changed pixels on the board).
+  // Diffuse AWB/flicker noise scatters pixels across the whole board (< 40% concentration) -> REJECT!
+  const concentration = dart.pixels.length / Math.max(1, totalBinaryPx);
+  if (concentration < 0.48) return null;
+
+  // Guard 3: Minimum core sharpness & physical confidence check
+  // Rejects soft diffuse shadow bands or mild color drift that barely clear threshold.
+  let strongCorePx = 0;
+  let gradSum = 0;
+  for (let i = 0; i < dart.pixels.length; i++) {
+    const idx = dart.pixels[i];
+    if (confidence[idx] >= Math.min(0.6, threshold + 0.12)) strongCorePx++;
+    gradSum += gradInnovation[idx];
+  }
+  const meanGrad = gradSum / Math.max(1, dart.pixels.length);
+  const meanConf = dart.weightSum / Math.max(1, dart.pixels.length);
+  if (strongCorePx < 24 || (meanGrad < 10.5 && meanConf < 0.48)) return null;
 
   const W = WARP_SIZE;
 

@@ -8,8 +8,6 @@ import {
   Shuffle,
   Trash2,
   Users,
-  Volume2,
-  Zap,
 } from 'lucide-react';
 import {
   type MatchSettings,
@@ -118,22 +116,11 @@ export const SetupLobby: React.FC<SetupLobbyProps> = ({
   return (
     <main className="lobby-container">
       <section className="lobby-hero">
-        <h1>Licznik darta z kamery na statywie</h1>
+        <h1>Nowa gra</h1>
         <p>
-          Wielosystemowa detekcja grotu lotki odporna na cienie bocznej lampki i słabe oświetlenie
-          (stacking klatek + odrzucanie cienia Horprasert/NCC + normalizacja ekspozycji).
+          Dodaj graczy, wybierz zasady i postaw telefon na statywie — tarcza wykryje się sama, a
+          lektor ogłosi wyniki.
         </p>
-        <div className="system-pills">
-          <span className="sys-pill">
-            <Cpu size={13} /> 4-kanałowy filtr cienia
-          </span>
-          <span className="sys-pill">
-            <Zap size={13} /> Stacking klatek (tryb nocny)
-          </span>
-          <span className="sys-pill">
-            <Volume2 size={13} /> Lektor PL & auto-wyjmowanie lotek
-          </span>
-        </div>
       </section>
 
       <div className="lobby-grid">

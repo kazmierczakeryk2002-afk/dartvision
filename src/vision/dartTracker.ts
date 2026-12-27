@@ -208,31 +208,46 @@ export class DartVisionTracker {
     if (!this.prevLiveFrame) this.prevLiveFrame = new Float32Array(currRGB.length);
     this.prevLiveFrame.set(currRGB);
 
-    const motionThresh = Math.max(2.1, this.lighting.noiseSigma * 0.65);
-    const calmThresh = Math.max(1.5, this.lighting.noiseSigma * 0.45);
-    const isMoving = motion.meanAbsDiff > motionThresh || motion.changedFraction > 0.015;
+    const motionThresh = Math.max(3.2, this.lighting.noiseSigma * 0.85);
+    const calmThresh = Math.max(2.2, this.lighting.noiseSigma * 0.60);
+    const isMoving = motion.meanAbsDiff > motionThresh || motion.changedFraction > 0.022;
 
-    // 3. State transitions
+    // 3. State transitions (with anti-deadlock watchdog & continuous AWB drift tracking)
     if (this.state === 'IDLE_READY' || this.state === 'WAIT_PULLOUT') {
       if (isMoving) {
         this.state = 'MOTION';
         this.motionFramesCount = 1;
         this.calmFramesCount = 0;
         this.stacker.reset();
-      } else if (this.state === 'IDLE_READY' && this.dartCountOnBoard === 0) {
-        const alpha = 0.008;
+      } else {
+        // Gentle EMA ambient adaptation when completely calm:
+        // tracks iPhone AWB color shifts & slow room lighting changes without erasing stuck darts!
+        const alpha = 0.012;
         const invAlpha = 1 - alpha;
-        const len = this.emptyBoardRef.length;
-        for (let i = 0; i < len; i++) {
-          const v = this.emptyBoardRef[i] * invAlpha + currRGB[i] * alpha;
-          this.emptyBoardRef[i] = v;
-          this.currentStepRef[i] = v;
+        const len = this.currentStepRef.length;
+        if (this.dartCountOnBoard === 0) {
+          for (let i = 0; i < len; i++) {
+            const v = this.emptyBoardRef[i] * invAlpha + currRGB[i] * alpha;
+            this.emptyBoardRef[i] = v;
+            this.currentStepRef[i] = v;
+          }
+        } else if (this.state === 'IDLE_READY') {
+          for (let i = 0; i < len; i++) {
+            this.currentStepRef[i] = this.currentStepRef[i] * invAlpha + currRGB[i] * alpha;
+          }
         }
       }
     } else if (this.state === 'MOTION') {
       if (isMoving) {
         this.motionFramesCount++;
         this.calmFramesCount = 0;
+        // Anti-deadlock watchdog: if subtle camera shimmer keeps firing for >25 frames (~1.8s)
+        // without heavy occlusion (hand in front of board), force stabilization so we NEVER freeze!
+        if (this.motionFramesCount > 25 && motion.changedFraction < 0.14) {
+          this.state = 'STABILIZING';
+          this.stacker.reset();
+          this.stacker.addFrame(currRGB);
+        }
       } else if (motion.meanAbsDiff <= calmThresh) {
         this.calmFramesCount++;
         if (this.calmFramesCount >= 4) {
@@ -242,8 +257,9 @@ export class DartVisionTracker {
         }
       }
     } else if (this.state === 'STABILIZING') {
-      if (isMoving) {
+      if (isMoving && motion.changedFraction > 0.04) {
         this.state = 'MOTION';
+        this.motionFramesCount = 1;
         this.calmFramesCount = 0;
         this.stacker.reset();
       } else {
@@ -271,20 +287,21 @@ export class DartVisionTracker {
       const vsEmpty = analyzeDartDifference(settledRGB, this.emptyBoardRef, this.config);
       let activePixels = 0;
       for (let i = 0; i < vsEmpty.confidence.length; i++) {
-        if (vsEmpty.confidence[i] >= 0.34) activePixels++;
+        if (vsEmpty.confidence[i] >= 0.36) activePixels++;
       }
       const remainingDart =
-        activePixels >= 45
+        activePixels >= 50
           ? locateDartTip(vsEmpty, {
               ringScale: this.ringScale,
               parallaxDir: this.parallaxDir,
               perspectiveSkew: this.perspectiveSkew,
-              confidenceThreshold: 0.36,
+              confidenceThreshold: 0.38,
             })
           : null;
-      if (activePixels < 260 && remainingDart === null) {
+      if (activePixels < 320 && remainingDart === null) {
         this.dartCountOnBoard = 0;
-        this.currentStepRef = new Float32Array(this.emptyBoardRef);
+        this.currentStepRef = new Float32Array(settledRGB);
+        this.emptyBoardRef = new Float32Array(settledRGB);
         this.state = 'IDLE_READY';
         this.lastAnalysis = vsEmpty;
         this.lastShadowPixelsRejected = vsEmpty.shadowPixelsRejected;
@@ -301,7 +318,7 @@ export class DartVisionTracker {
       return null;
     }
 
-    if (nowMs - this.lastDartTimestamp < 350) {
+    if (nowMs - this.lastDartTimestamp < 420) {
       this.state = this.dartCountOnBoard >= 3 ? 'WAIT_PULLOUT' : 'IDLE_READY';
       this.emitTelemetry(0, nowMs);
       return null;
@@ -314,7 +331,7 @@ export class DartVisionTracker {
     renderDiagnosticOverlay(settledRGB, analysis, this.lastDiagnosticRGBA);
 
     const recentAcoustic = this.acousticArmed && nowMs - this.lastAcousticImpactAt < 2200;
-    const confThresh = recentAcoustic ? 0.31 : 0.34;
+    const confThresh = recentAcoustic ? 0.34 : 0.38;
 
     const detection = locateDartTip(analysis, {
       ringScale: this.ringScale,
@@ -332,6 +349,21 @@ export class DartVisionTracker {
       this.emitTelemetry(0, nowMs);
       this.callbacks.onDartDetected(detection, this.lastDiagnosticRGBA);
       return detection;
+    }
+
+    // No valid dart found! If it was a room light change / shadow shift / AWB jump with no dart,
+    // smoothly adapt currentStepRef so the camera immediately recovers for the next real throw!
+    let changedPx = 0;
+    for (let i = 0; i < analysis.confidence.length; i++) {
+      if (analysis.confidence[i] >= 0.34) changedPx++;
+    }
+    if (changedPx < 240 || changedPx > 14000) {
+      for (let i = 0; i < this.currentStepRef.length; i++) {
+        this.currentStepRef[i] = this.currentStepRef[i] * 0.4 + settledRGB[i] * 0.6;
+        if (this.dartCountOnBoard === 0) {
+          this.emptyBoardRef[i] = this.currentStepRef[i];
+        }
+      }
     }
 
     this.state = this.dartCountOnBoard >= 3 ? 'WAIT_PULLOUT' : 'IDLE_READY';
