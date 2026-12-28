@@ -39,6 +39,7 @@ export interface TipDetectionInput {
   perspectiveSkew: number;
   confidenceThreshold: number;
   maxDarts: number;
+  knownTipsInTurn?: Point2D[];
 }
 
 export interface TipDetectionBackend {
@@ -305,8 +306,9 @@ export function mapBoxCenterToCanonical(box: RawYoloBox, meta: LetterboxMeta): P
 }
 
 /**
- * Hybrid fusion: match ONNX-detected `dart_tip` keypoints against the `after - before`
- * diff mask so previously landed darts already baked into `currentStepRef` are ignored!
+ * Hybrid fusion: match ONNX-detected `dart_tip` keypoints against previously scored turn tips
+ * and the `after - before` diff mask (both around the tip and along the barrel/flight corridor
+ * for matte-black points embedded in black sisal).
  */
 export function fuseOnnxTipsWithDiffMask(
   boxes: readonly RawYoloBox[],
@@ -316,15 +318,30 @@ export function fuseOnnxTipsWithDiffMask(
     ringScale: number;
     maxDarts: number;
     parallaxDir?: Point2D | null;
+    knownTipsInTurn?: readonly Point2D[];
     matchRadiusPx?: number;
     minMaskConfidence?: number;
   }
 ): DartDetection[] {
-  const matchRadius = options.matchRadiusPx ?? 14;
+  const matchRadius = options.matchRadiusPx ?? 15;
   const minMaskConf = options.minMaskConfidence ?? 0.25;
+  const knownTips = options.knownTipsInTurn;
   const tipBoxes = boxes
     .filter((b) => b.classId === DART_TIP_CLASS_ID)
     .sort((a, b) => b.confidence - a.confidence);
+
+  // Unit vector along barrel/flight (+parallaxDir) when available
+  let pUx = 0;
+  let pUy = 0;
+  let hasParallax = false;
+  if (options.parallaxDir) {
+    const plen = Math.hypot(options.parallaxDir.x, options.parallaxDir.y);
+    if (plen > 1e-4) {
+      pUx = options.parallaxDir.x / plen;
+      pUy = options.parallaxDir.y / plen;
+      hasParallax = true;
+    }
+  }
 
   const detections: DartDetection[] = [];
   const W = WARP_SIZE;
@@ -333,7 +350,15 @@ export function fuseOnnxTipsWithDiffMask(
     if (detections.length >= options.maxDarts) break;
     const tip = mapBoxCenterToCanonical(box, meta);
 
-    // Check local neighborhood in diff mask (ensures tip belongs to a NEW dart)
+    // 1. Skip darts already scored earlier in this turn (< 9.5 mm)
+    if (knownTips && knownTips.length > 0) {
+      const isAlreadyScored = knownTips.some((k) => Math.hypot(k.x - tip.x, k.y - tip.y) < 9.5);
+      if (isAlreadyScored) {
+        continue;
+      }
+    }
+
+    // 2. Check local neighborhood around the tip itself in the diff mask
     const cx = Math.round(tip.x);
     const cy = Math.round(tip.y);
     let maxLocalConf = 0;
@@ -359,10 +384,47 @@ export function fuseOnnxTipsWithDiffMask(
       }
     }
 
-    if (maxLocalConf < minMaskConf || activePx < 6) {
-      // Tip belongs to an already-scored dart or background false positive
+    let tipHit = maxLocalConf >= minMaskConf && activePx >= 6;
+    let barrelHit = false;
+    let barrelMaxConf = 0;
+    let barrelActivePx = 0;
+    let barrelSumX = 0;
+    let barrelSumY = 0;
+
+    // 3. Fallback for matte-black points embedded in matte-black sisal:
+    // if contrast right around the tip is zero, check the barrel/flight corridor
+    // from 10 mm to 45 mm along +parallaxDir (±7 mm cross-track width).
+    if (!tipHit && hasParallax && box.confidence >= 0.45) {
+      const perpX = -pUy;
+      const perpY = pUx;
+      for (let t = 10; t <= 45; t += 1) {
+        const bx = tip.x + pUx * t;
+        const by = tip.y + pUy * t;
+        for (let perp = -7; perp <= 7; perp += 1) {
+          const sx = Math.round(bx + perpX * perp);
+          const sy = Math.round(by + perpY * perp);
+          if (sx < 0 || sx >= W || sy < 0 || sy >= W) continue;
+          const c = analysis.confidence[sy * W + sx];
+          if (c > barrelMaxConf) barrelMaxConf = c;
+          if (c >= minMaskConf) {
+            barrelActivePx++;
+            barrelSumX += sx;
+            barrelSumY += sy;
+          }
+        }
+      }
+      barrelHit = barrelMaxConf >= minMaskConf && barrelActivePx >= 6;
+    }
+
+    if (!tipHit && !barrelHit) {
+      // Neither tip nor barrel corridor shows a newly landed dart
       continue;
     }
+
+    const bestLocalConf = tipHit ? maxLocalConf : barrelMaxConf;
+    const bestActivePx = tipHit ? activePx : barrelActivePx;
+    const bestSumX = tipHit ? sumX : barrelSumX;
+    const bestSumY = tipHit ? sumY : barrelSumY;
 
     // Deduplicate against already-accepted tips within 7mm
     if (detections.some((d) => Math.hypot(d.tip.x - tip.x, d.tip.y - tip.y) < 7)) {
@@ -371,14 +433,14 @@ export function fuseOnnxTipsWithDiffMask(
 
     // Estimate flight direction for visual overlay (parallax vector or local diff centroid)
     let flight: Point2D;
-    if (options.parallaxDir) {
+    if (hasParallax) {
       flight = {
-        x: Math.max(0, Math.min(W - 1, tip.x + options.parallaxDir.x * 65)),
-        y: Math.max(0, Math.min(W - 1, tip.y + options.parallaxDir.y * 65)),
+        x: Math.max(0, Math.min(W - 1, tip.x + pUx * 65)),
+        y: Math.max(0, Math.min(W - 1, tip.y + pUy * 65)),
       };
-    } else if (activePx > 0) {
-      const mx = sumX / activePx;
-      const my = sumY / activePx;
+    } else if (bestActivePx > 0) {
+      const mx = bestSumX / bestActivePx;
+      const my = bestSumY / bestActivePx;
       const vx = mx - tip.x;
       const vy = my - tip.y;
       const len = Math.hypot(vx, vy) || 1;
@@ -394,7 +456,7 @@ export function fuseOnnxTipsWithDiffMask(
     const prox = computeWireProximity(tip.x, tip.y, options.ringScale);
     const fusedConf = Math.max(
       0.4,
-      Math.min(0.99, box.confidence * 0.72 + maxLocalConf * 0.28)
+      Math.min(0.99, box.confidence * 0.72 + bestLocalConf * 0.28)
     );
 
     detections.push({
@@ -403,7 +465,7 @@ export function fuseOnnxTipsWithDiffMask(
       axisAngleRad: Math.atan2(tip.y - flight.y, tip.x - flight.x),
       dartLengthMm: Math.hypot(tip.x - flight.x, tip.y - flight.y),
       confidence: fusedConf,
-      areaPx: activePx,
+      areaPx: bestActivePx,
       shadowPixelsRejected: analysis.shadowPixelsRejected,
       score,
       tipDisambiguation: 'combined',
@@ -579,6 +641,7 @@ export class OnnxDeepDartsBackend implements TipDetectionBackend {
       ringScale: input.ringScale,
       maxDarts: input.maxDarts,
       parallaxDir: input.parallaxDir,
+      knownTipsInTurn: input.knownTipsInTurn,
       matchRadiusPx: 15,
       minMaskConfidence: 0.24,
     });

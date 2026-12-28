@@ -59,6 +59,7 @@ import {
   type CameraSession,
 } from '../utils/camera';
 import {
+  type TipAccuracy,
   clearTrainingSamples,
   exportSamplesAsZip,
   getTrainingSampleCount,
@@ -81,6 +82,7 @@ import {
   WARP_SIZE,
   createManualScore,
   polarToCanonical,
+  scoreFromCanonicalPoint,
 } from '../vision/boardGeometry';
 import {
   type BeforeAfterSnapshot,
@@ -271,6 +273,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<VisionTab>('live');
   const [editingSlot, setEditingSlot] = useState<number | null>(null);
+  const [pickTipSlot, setPickTipSlot] = useState<number | null>(null);
   const [showCvDrawer, setShowCvDrawer] = useState(false);
   const [showStatsModal, setShowStatsModal] = useState(false);
   const [voiceMode, setVoiceMode] = useState<VoiceMode>(
@@ -618,6 +621,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
       turnSnapshotsRef.current = {};
       setTurnDetections([]);
       setCorrectedSlots({});
+      setPickTipSlot(null);
       if (matchRef.current.settings.autoNextOnPullout && !matchRef.current.matchWinnerId) {
         const prev = matchRef.current;
         if (prev.currentTurnDarts.length > 0 || prev.turnBust || prev.legWinnerId) {
@@ -940,7 +944,22 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     paintDiagnosticCanvas(trackerRef.current.getLastDiagnosticRGBA(), []);
   };
 
+  const handleExactTipCanvasPick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (pickTipSlot === null) return false;
+    const canvas = e.currentTarget;
+    const rect = canvas.getBoundingClientRect();
+    const x = Math.max(0, Math.min(WARP_SIZE - 1, ((e.clientX - rect.left) / rect.width) * WARP_SIZE));
+    const y = Math.max(0, Math.min(WARP_SIZE - 1, ((e.clientY - rect.top) / rect.height) * WARP_SIZE));
+    const slotIdx = pickTipSlot;
+    const exactScore = scoreFromCanonicalPoint(x, y, calibration?.ringScale ?? 1.0);
+    setPickTipSlot(null);
+    setEditingSlot(null);
+    applyCorrectionToSlot(slotIdx, exactScore, 'exact_verified', true);
+    return true;
+  };
+
   const handleLiveCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (handleExactTipCanvasPick(e)) return;
     if (mode !== 'simulator') return;
     const canvas = e.currentTarget;
     const rect = canvas.getBoundingClientRect();
@@ -949,12 +968,17 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     handleSimulatorThrowAt(x, y);
   };
 
+  const handleDiagCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    handleExactTipCanvasPick(e);
+  };
+
   // One-Tap "Kalibruj warunki (Światło / Cień)" button
   const handleCalibrateConditions = () => {
     unlockAudioOnGesture();
     turnDetectionsRef.current = [];
     setTurnDetections([]);
     setCorrectedSlots({});
+    setPickTipSlot(null);
     if (mode === 'simulator') {
       rebuildSimulatorBoard(simEnv, simTripod);
     } else {
@@ -1026,6 +1050,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
   const handleNextPlayer = () => {
     unlockAudioOnGesture();
     setEditingSlot(null);
+    setPickTipSlot(null);
     turnDetectionsRef.current = [];
     setTurnDetections([]);
     setCorrectedSlots({});
@@ -1051,6 +1076,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
 
   const handleUndo = () => {
     setEditingSlot(null);
+    setPickTipSlot(null);
     const next = undoLastAction(matchRef.current);
     matchRef.current = next;
     onMatchChange(() => next);
@@ -1388,12 +1414,14 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     turnSnapshotsRef.current = {};
     setTurnDetections([]);
     setCorrectedSlots({});
+    setPickTipSlot(null);
     setLastBanner('Zakończono test na nagraniu wideo.');
   };
 
   const saveSampleFromSlot = async (
     slotIdx: number,
     correctedScore: DartScoreResult,
+    tipAccuracy: TipAccuracy = 'predicted_accepted',
     silent = false
   ): Promise<boolean> => {
     let snap: BeforeAfterSnapshot | null = turnSnapshotsRef.current[slotIdx] ?? null;
@@ -1414,6 +1442,24 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     }
 
     const det = turnDetectionsRef.current[slotIdx];
+    const currentTip = { x: correctedScore.boardX, y: correctedScore.boardY };
+
+    // Collect EVERY dart physically visible on after.jpg (previous darts in this turn + current dart)
+    const allTipsOnBoard: { x: number; y: number }[] = [];
+    for (let i = 0; i <= slotIdx; i++) {
+      if (i === slotIdx) {
+        allTipsOnBoard.push(currentTip);
+        continue;
+      }
+      const prevDet = turnDetectionsRef.current[i];
+      const prevDart = matchRef.current.currentTurnDarts[i];
+      if (prevDart) {
+        allTipsOnBoard.push({ x: prevDart.score.boardX, y: prevDart.score.boardY });
+      } else if (prevDet) {
+        allTipsOnBoard.push({ x: prevDet.tip.x, y: prevDet.tip.y });
+      }
+    }
+
     const [beforeJpeg, afterJpeg] = await Promise.all([
       rgbFloatToJpegBlob(snap.beforeRGB, WARP_SIZE, 0.92),
       rgbFloatToJpegBlob(snap.afterRGB, WARP_SIZE, 0.92),
@@ -1422,11 +1468,13 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     const ok = await saveTrainingSample({
       id: `s_${Date.now()}_${slotIdx}`,
       timestamp: Date.now(),
-      predictedTip: det?.tip ?? { x: correctedScore.boardX, y: correctedScore.boardY },
+      predictedTip: det?.tip ?? currentTip,
       predictedLabel: det?.score.label ?? correctedScore.label,
-      correctedTip: { x: correctedScore.boardX, y: correctedScore.boardY },
+      correctedTip: currentTip,
       correctedLabel: correctedScore.label,
       correctedScore,
+      allTipsOnBoard,
+      tipAccuracy,
       wireDistanceMm: det?.wireDistanceMm ?? 0,
       confidence: det?.confidence ?? 0,
       parallaxDir: snap.parallaxDir,
@@ -1439,10 +1487,16 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     if (ok) {
       const count = await getTrainingSampleCount();
       setSampleCount(count);
+      const accLabel =
+        tipAccuracy === 'exact_verified'
+          ? 'dokładny grot'
+          : tipAccuracy === 'predicted_accepted'
+          ? 'poprawny rzut'
+          : 'klawiatura';
       setLastBanner(
         silent
-          ? `Poprawiono #${slotIdx + 1} na ${correctedScore.label} · zapisano próbkę (#${count})`
-          : `Zapisano próbkę treningową (${correctedScore.label}) · łącznie: ${count}`
+          ? `Poprawiono #${slotIdx + 1} na ${correctedScore.label} · zapisano próbkę (${accLabel}, #${count})`
+          : `Zapisano próbkę (${correctedScore.label} · ${accLabel}, ${allTipsOnBoard.length} lot. na tarczy) · łącznie: ${count}`
       );
     }
     return ok;
@@ -1457,7 +1511,23 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
       setLastBanner('Brak wykrytej lotki do zapisania próbki.');
       return;
     }
-    void saveSampleFromSlot(idx, score, false);
+    const accuracy: TipAccuracy = correctedSlots[idx] ? 'exact_verified' : 'predicted_accepted';
+    void saveSampleFromSlot(idx, score, accuracy, false);
+  };
+
+  const handleStartPickExactTip = () => {
+    const idx = editingSlot ?? Math.max(0, turnDetectionsRef.current.length - 1);
+    const hasSlot =
+      idx >= 0 &&
+      (Boolean(matchRef.current.currentTurnDarts[idx]) || Boolean(turnDetectionsRef.current[idx]));
+    if (!hasSlot) {
+      setLastBanner('Brak lotki do poprawy — najpierw rzuć lub wykryj lotkę.');
+      return;
+    }
+    setEditingSlot(idx);
+    setPickTipSlot(idx);
+    setActiveTab('diagnostic');
+    setLastBanner(`Stuknij dokładny grot lotki #${idx + 1} na podglądzie 440×440.`);
   };
 
   const handleExportSamplesZip = async () => {
@@ -1476,21 +1546,26 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     setLastBanner('Wyczyszczono zapisane próbki treningowe.');
   };
 
-  const applyCorrectionToSlot = (slotIdx: number, score: DartScoreResult) => {
+  const applyCorrectionToSlot = (
+    slotIdx: number,
+    score: DartScoreResult,
+    tipAccuracy: TipAccuracy = 'keypad_approx',
+    forceSaveSample = false
+  ) => {
     const next = replaceCurrentTurnDart(matchRef.current, slotIdx, score);
     matchRef.current = next;
     onMatchChange(() => next);
     setCorrectedSlots((prev) => ({ ...prev, [slotIdx]: true }));
     setLastBanner(`Poprawiono lotkę #${slotIdx + 1} na ${score.label}`);
-    if (collectSamplesRef.current) {
-      void saveSampleFromSlot(slotIdx, score, true);
+    if (forceSaveSample || collectSamplesRef.current) {
+      void saveSampleFromSlot(slotIdx, score, tipAccuracy, !forceSaveSample);
     }
   };
 
   const handlePickManualScore = (score: DartScoreResult) => {
     unlockAudioOnGesture();
     if (editingSlot !== null) {
-      applyCorrectionToSlot(editingSlot, score);
+      applyCorrectionToSlot(editingSlot, score, 'keypad_approx', false);
       setEditingSlot(null);
       return;
     }
@@ -1983,7 +2058,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
               onClick={handleLiveCanvasClick}
               style={{
                 display: activeTab === 'live' ? 'block' : 'none',
-                cursor: mode === 'simulator' ? 'crosshair' : 'default',
+                cursor: mode === 'simulator' || pickTipSlot !== null ? 'crosshair' : 'default',
               }}
             />
 
@@ -1992,7 +2067,11 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
               width={WARP_SIZE}
               height={WARP_SIZE}
               className="vision-canvas"
-              style={{ display: activeTab === 'diagnostic' ? 'block' : 'none' }}
+              onClick={handleDiagCanvasClick}
+              style={{
+                display: activeTab === 'diagnostic' ? 'block' : 'none',
+                cursor: pickTipSlot !== null ? 'crosshair' : 'default',
+              }}
             />
 
             {activeTab === 'board' && (
@@ -2159,7 +2238,25 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
                 className="btn btn-secondary btn-sm"
                 onClick={handleSaveCurrentSample}
               >
-                <Save size={13} /> Zapisz próbkę
+                <Save size={13} /> Zapisz poprawny rzut
+              </button>
+              <button
+                type="button"
+                id="btn-pick-exact-tip"
+                className={`btn btn-sm ${pickTipSlot !== null ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => {
+                  if (pickTipSlot !== null) {
+                    setPickTipSlot(null);
+                    setEditingSlot(null);
+                  } else {
+                    handleStartPickExactTip();
+                  }
+                }}
+              >
+                <Crosshair size={13} />{' '}
+                {pickTipSlot !== null
+                  ? `Anuluj wskazanie (#${pickTipSlot + 1})`
+                  : 'Wskaż dokładny grot'}
               </button>
               {sampleCount > 0 && (
                 <>
@@ -2182,6 +2279,11 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
                 </>
               )}
             </div>
+            {pickTipSlot !== null && (
+              <div style={{ fontSize: '0.75rem', color: 'var(--accent-brass)', marginTop: 6 }}>
+                Kliknij dokładnie miejsce wbicia grotu lotki #{pickTipSlot + 1} na podglądzie 440×440 — próbka zapisze się jako <code>exact_verified</code>.
+              </div>
+            )}
           </div>
         )}
 

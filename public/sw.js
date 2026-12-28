@@ -1,4 +1,4 @@
-const CACHE_NAME = 'dartvision-v9';
+const CACHE_NAME = 'dartvision-v11';
 const APP_SHELL = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', (event) => {

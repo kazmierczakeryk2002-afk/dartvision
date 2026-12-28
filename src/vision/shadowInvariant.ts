@@ -252,7 +252,11 @@ export class FrameStacker {
  * First removes global brightness shift (iPhone AE/AWB breathing!) before measuring
  * localized pixel motion, so camera exposure adjustments NEVER trigger false "Wykryto ruch...".
  */
-export function computeMotionEnergy(prevRGB: Float32Array, currRGB: Float32Array): {
+export function computeMotionEnergy(
+  prevRGB: Float32Array,
+  currRGB: Float32Array,
+  noiseSigma = 3.0
+): {
   meanAbsDiff: number;
   changedFraction: number;
 } {
@@ -265,6 +269,7 @@ export function computeMotionEnergy(prevRGB: Float32Array, currRGB: Float32Array
     sumCurr += currRGB[i] + currRGB[i + 1] + currRGB[i + 2];
   }
   const gain = sumCurr > 100 ? Math.max(0.65, Math.min(1.55, sumPrev / sumCurr)) : 1.0;
+  const changeThresh = Math.max(10, noiseSigma * 3.8);
 
   let diffSum = 0;
   let changed = 0;
@@ -276,7 +281,7 @@ export function computeMotionEnergy(prevRGB: Float32Array, currRGB: Float32Array
         Math.abs(currRGB[i + 2] * gain - prevRGB[i + 2])) *
       0.3333;
     diffSum += d;
-    if (d > 14) changed++;
+    if (d > changeThresh) changed++;
   }
   return {
     meanAbsDiff: count > 0 ? diffSum / count : 0,
@@ -284,17 +289,17 @@ export function computeMotionEnergy(prevRGB: Float32Array, currRGB: Float32Array
   };
 }
 
-const GRID_N = 8;
-const TILE_SIZE = WARP_SIZE / GRID_N; // 55 mm per tile (much larger than a 6mm dart barrel!)
+const GRID_N = 4;
+const TILE_SIZE = WARP_SIZE / GRID_N; // 110 mm per tile (resilient to 2-3 dart clusters + shadows)
 
 /**
- * Local 8x8 Block-Wise Illumination & White-Balance Normalization:
+ * Robust 4x4 Block-Wise Illumination, White-Balance & Black-Level Normalization:
  *  1. Computes global median R/G/B gain across the board.
- *  2. Computes per-tile (55x55 mm) median R/G/B gains across an 8x8 grid.
- *     Because a dart barrel occupies <6% of a 55x55 mm tile, the tile median is
- *     100% immune to the dart while smoothly canceling ANY uneven lamp shadow shift,
- *     passing player shadow, or iPhone AE/AWB color drift across the board!
- *  3. Bilinearly interpolates the 8x8 gain field across every pixel of the board.
+ *  2. Computes per-tile (110x110 mm) inlier-only median R/G/B gains across a 4x4 grid,
+ *     discarding pixels that deviate > ±32% from the global gain (darts & deep cast shadows).
+ *  3. Estimates a gentle additive black-level offset per channel (ref ≈ a*curr + b) on
+ *     inlier dark-to-mid pixels to compensate for non-linear Smart HDR tone-mapping.
+ *  4. Bilinearly interpolates the 4x4 gain field across every pixel of the board.
  */
 export function normalizeExposureToRef(
   currRGB: Float32Array,
@@ -317,6 +322,8 @@ export function normalizeExposureToRef(
     if (rb > 20 && cb > 12) globalB.push(rb / cb);
   }
 
+  const meanLuma = EXPOSURE_SAMPLE_INDICES.length > 0 ? lumaSum / EXPOSURE_SAMPLE_INDICES.length : 100;
+
   const medianClamped = (arr: number[], fallback: number, lo = 0.5, hi = 2.0): number => {
     if (arr.length < 12) return fallback;
     arr.sort((a, b) => a - b);
@@ -328,10 +335,42 @@ export function normalizeExposureToRef(
   const gG = medianClamped(globalG, 1.0, 0.52, 1.92);
   const gB = medianClamped(globalB, 1.0, 0.52, 1.92);
 
-  // Build 8x8 local tile gain grid (blended slightly toward global gain for stability)
+  // Gentle additive black-level offset (Smart HDR tone-mapping: ref ≈ a * curr + b)
+  const estimateChannelOffset = (ch: 0 | 1 | 2, gain: number): number => {
+    const loBound = 3;
+    const hiBound = Math.max(55, meanLuma * 0.72);
+    const residuals: number[] = [];
+    for (let s = 0; s < EXPOSURE_SAMPLE_INDICES.length; s++) {
+      const i = EXPOSURE_SAMPLE_INDICES[s] * 3 + ch;
+      const rv = refRGB[i];
+      const cv = currRGB[i];
+      if (rv >= loBound && rv <= hiBound && cv >= 2) {
+        const res = rv - cv * gain;
+        if (Math.abs(res) < 20) {
+          residuals.push(res);
+        }
+      }
+    }
+    if (residuals.length < 24) return 0;
+    residuals.sort((a, b) => a - b);
+    const medRes = residuals[Math.floor(residuals.length * 0.5)];
+    // Ignore tiny residuals (<= 1.5) and damp gently so matte-black darts keep full contrast
+    if (Math.abs(medRes) <= 1.5) return 0;
+    return Math.max(-12, Math.min(12, medRes * 0.45));
+  };
+
+  const offR = estimateChannelOffset(0, gR);
+  const offG = estimateChannelOffset(1, gG);
+  const offB = estimateChannelOffset(2, gB);
+
+  // Build 4x4 local tile gain grid using inlier-only ratios within ±32% of global gain
   const tileR = new Float32Array(GRID_N * GRID_N);
   const tileG = new Float32Array(GRID_N * GRID_N);
   const tileB = new Float32Array(GRID_N * GRID_N);
+
+  const gRLo = gR * 0.68, gRHi = gR * 1.32;
+  const gGLo = gG * 0.68, gGHi = gG * 1.32;
+  const gBLo = gB * 0.68, gBHi = gB * 1.32;
 
   for (let ty = 0; ty < GRID_N; ty++) {
     const y0 = Math.floor(ty * TILE_SIZE);
@@ -352,26 +391,34 @@ export function normalizeExposureToRef(
           const i = p * 3;
           const rr = refRGB[i], rg = refRGB[i + 1], rb = refRGB[i + 2];
           const cr = currRGB[i], cg = currRGB[i + 1], cb = currRGB[i + 2];
-          if (rr > 18 && cr > 10) lr.push(rr / cr);
-          if (rg > 18 && cg > 10) lg.push(rg / cg);
-          if (rb > 18 && cb > 10) lb.push(rb / cb);
+          if (rr > 18 && cr > 10) {
+            const ratio = rr / cr;
+            if (ratio >= gRLo && ratio <= gRHi) lr.push(ratio);
+          }
+          if (rg > 18 && cg > 10) {
+            const ratio = rg / cg;
+            if (ratio >= gGLo && ratio <= gGHi) lg.push(ratio);
+          }
+          if (rb > 18 && cb > 10) {
+            const ratio = rb / cb;
+            if (ratio >= gBLo && ratio <= gBHi) lb.push(ratio);
+          }
         }
       }
 
       const idx = ty * GRID_N + tx;
-      // Local tile median bounded within +/- 38% of global gain to prevent over-correcting large objects
-      const locR = medianClamped(lr, gR, gR * 0.62, gR * 1.38);
-      const locG = medianClamped(lg, gG, gG * 0.62, gG * 1.38);
-      const locB = medianClamped(lb, gB, gB * 0.62, gB * 1.38);
+      const locR = medianClamped(lr, gR, gRLo, gRHi);
+      const locG = medianClamped(lg, gG, gGLo, gGHi);
+      const locB = medianClamped(lb, gB, gBLo, gBHi);
 
-      // 72% local + 28% global smoothly removes gradual moving shadows & uneven AWB without washing out darts
+      // 72% local inlier + 28% global smoothly removes gradual moving shadows & uneven AWB
       tileR[idx] = locR * 0.72 + gR * 0.28;
       tileG[idx] = locG * 0.72 + gG * 0.28;
       tileB[idx] = locB * 0.72 + gB * 0.28;
     }
   }
 
-  // Bilinearly apply the 8x8 local gain field across every canonical pixel
+  // Bilinearly apply the 4x4 local gain field + gentle black-level offset across every canonical pixel
   const normalized = new Float32Array(N_PIXELS * 3);
   for (let y = 0; y < WARP_SIZE; y++) {
     const fy = (y + 0.5) / TILE_SIZE - 0.5;
@@ -403,16 +450,16 @@ export function normalizeExposureToRef(
       const mB = tileB[k00] * w00 + tileB[k10] * w10 + tileB[k01] * w01 + tileB[k11] * w11;
 
       const i = (row + x) * 3;
-      normalized[i] = Math.min(255, currRGB[i] * mR);
-      normalized[i + 1] = Math.min(255, currRGB[i + 1] * mG);
-      normalized[i + 2] = Math.min(255, currRGB[i + 2] * mB);
+      normalized[i] = Math.max(0, Math.min(255, currRGB[i] * mR + offR));
+      normalized[i + 1] = Math.max(0, Math.min(255, currRGB[i + 1] * mG + offG));
+      normalized[i + 2] = Math.max(0, Math.min(255, currRGB[i + 2] * mB + offB));
     }
   }
 
   return {
     normalized,
     gains: [gR, gG, gB],
-    meanLuma: EXPOSURE_SAMPLE_INDICES.length > 0 ? lumaSum / EXPOSURE_SAMPLE_INDICES.length : 100,
+    meanLuma,
   };
 }
 
@@ -615,20 +662,28 @@ export function analyzeDartDifference(
   const gradInnovation = new Float32Array(N_PIXELS);
   const nccDissimilarity = new Float32Array(N_PIXELS);
 
-  // Post-stacking difference noise: luma noise is ~0.67x of per-channel RGB noise,
-  // and diff of two N-frame stacks has sqrt(2/N) factor -> effective channel diff sigma:
+  // Post-stacking difference noise:
+  //  - config.noiseSigma from FrameStacker is ALREADY luminance noise!
+  //  - refL/curL also pass through [1,4,1]/6 smoothing in heavyLowLight (variance factor ~0.55).
+  //  - chromaDistMap uses UN-SMOOTHED 3-channel RGB (~1.48x per-channel noise vs luma).
   const stackN = Math.max(1, config.stackedFrames ?? 4);
-  const channelSigma = config.noiseSigma * 1.48;
-  const sigmaDiff = Math.max(2.0, channelSigma * Math.sqrt(2 / stackN));
+  const smoothVarFactor = heavyLowLight ? 0.55 : 1.0;
+  const lumaSigmaDiff = Math.max(1.8, config.noiseSigma * Math.sqrt((2 / stackN) * smoothVarFactor));
+  const rgbSigmaDiff = Math.max(2.0, config.noiseSigma * 1.48 * Math.sqrt(2 / stackN));
   const lumaScale = Math.max(0.55, Math.min(1.15, meanLuma / 105));
   const sens = Math.max(0.6, Math.min(1.5, config.sensitivity));
   const shadowStr = Math.max(0.5, Math.min(1.6, config.shadowSuppression));
 
-  // Precompute local alpha (brightness ratio) map first so Sobel gradient innovation
-  // can normalize current gradients by local illuminance factor!
+  // Precompute local alpha (brightness ratio) map, chroma distortion, and log-luminance maps
   const alphaMap = new Float32Array(N_PIXELS);
   const chromaDistMap = new Float32Array(N_PIXELS);
   const lumaDiffMap = new Float32Array(N_PIXELS);
+  const refLogL = new Float32Array(N_PIXELS);
+  const curLogL = new Float32Array(N_PIXELS);
+
+  const bias = Math.max(3.5, Math.min(11, meanLuma * 0.085));
+  const logEps = Math.max(6, meanLuma * 0.12);
+  const logScale = Math.max(32, meanLuma) * 0.25;
 
   for (let p = 0; p < N_PIXELS; p++) {
     if (!BOARD_ROI_MASK[p]) {
@@ -644,7 +699,6 @@ export function analyzeDartDifference(
     const cb = currRGB[i + 2];
 
     // Regularized dot-product brightness ratio alpha = (curr . ref) / (|ref|^2 + eps)
-    const bias = 10 + 4 * lumaScale;
     const rrB = rr + bias;
     const rgB = rg + bias;
     const rbB = rb + bias;
@@ -663,11 +717,13 @@ export function analyzeDartDifference(
     const db = cbB - alpha * rbB;
     chromaDistMap[p] = Math.sqrt(dr * dr + dg * dg + db * db);
     lumaDiffMap[p] = curL[p] - refL[p];
+    refLogL[p] = Math.log(refL[p] + logEps);
+    curLogL[p] = Math.log(curL[p] + logEps);
   }
 
   // Board-level structural similarity over scoring circle (used for bulletproof pullout detection)
-  const simLumaTol = Math.max(12, sigmaDiff * 3.4);
-  const simCdTol = Math.max(13, sigmaDiff * 3.5);
+  const simLumaTol = Math.max(12, lumaSigmaDiff * 3.8);
+  const simCdTol = Math.max(13, rgbSigmaDiff * 3.5);
   let simMatches = 0;
   for (let s = 0; s < EXPOSURE_SAMPLE_INDICES.length; s++) {
     const p = EXPOSURE_SAMPLE_INDICES[s];
@@ -680,7 +736,12 @@ export function analyzeDartDifference(
 
   // Cue 2: Fast 5x5 local Normalized Cross-Correlation (NCC) using sliding sums
   // Invariant to ANY local linear shadow/lighting change: I_curr = a * I_ref + b!
-  const nccVarFloor = Math.max(24, sigmaDiff * sigmaDiff * 6.5);
+  // Uses luma noise directly (no 1.48 RGB multiplier), scaled by stackN & smoothing and clamped
+  // to [24..110] so dim high-ISO scenes (noiseSigma = 7..12) never silence or flood the NCC channel.
+  const nccVarFloor = Math.max(
+    24,
+    Math.min(110, ((config.noiseSigma * config.noiseSigma * 2) / stackN) * (heavyLowLight ? 6.5 : 8.0))
+  );
   for (let y = 2; y < W - 2; y++) {
     const rowOff = y * W;
     for (let x = 2; x < W - 2; x++) {
@@ -688,7 +749,7 @@ export function analyzeDartDifference(
       if (!BOARD_ROI_MASK[p]) continue;
 
       const absDL = Math.abs(lumaDiffMap[p]);
-      if (absDL < sigmaDiff * 1.3 && chromaDistMap[p] < sigmaDiff * 1.6) {
+      if (absDL < lumaSigmaDiff * 1.35 && chromaDistMap[p] < rgbSigmaDiff * 1.55) {
         continue;
       }
 
@@ -723,10 +784,13 @@ export function analyzeDartDifference(
     }
   }
 
-  // Cue 3: Brightness-Normalized Sobel Gradient Innovation + Final 4-Cue Fusion
+  // Cue 3: Log-Luminance Sobel Gradient Innovation + Final 4-Cue Fusion
+  // Multiplicative shadows become pure additive constants in log(L + logEps), vanishing from Sobel
+  // without the 3x noise amplification caused by dividing by alpha.
   let shadowPixelsRejected = 0;
-  const cdThreshold = Math.max(8.0, (7.5 * lumaScale + sigmaDiff * 2.2) / sens);
-  const gradThreshold = Math.max(15.5, (15.0 * lumaScale + sigmaDiff * 3.4) / sens);
+  const sigmaDiff = lumaSigmaDiff;
+  const cdThreshold = Math.max(8.0, (7.5 * lumaScale + rgbSigmaDiff * 2.2) / sens);
+  const gradThreshold = Math.max(15.5, (15.0 * lumaScale + lumaSigmaDiff * 3.6) / sens);
   const brightGainMin = 1.0 + 0.16 / sens;
 
   for (let y = 2; y < W - 2; y++) {
@@ -740,12 +804,12 @@ export function analyzeDartDifference(
       const dL = lumaDiffMap[p];
       const absDL = Math.abs(dL);
 
-      // Fast reject completely unchanged pixels (above 2.0 * sigmaDiff noise floor)
-      if (absDL < sigmaDiff * 1.8 && cd < sigmaDiff * 2.1 && nccDissimilarity[p] < 0.12) {
+      // Fast reject completely unchanged pixels
+      if (absDL < lumaSigmaDiff * 1.9 && cd < rgbSigmaDiff * 2.1 && nccDissimilarity[p] < 0.12) {
         continue;
       }
 
-      // Compute Sobel gradients on ref and current
+      // Compute linear reference gradient (used for static surround logo suppression & local threshold)
       const rTL = refL[p - W - 1], rT = refL[p - W], rTR = refL[p - W + 1];
       const rL = refL[p - 1], rR = refL[p + 1];
       const rBL = refL[p + W - 1], rB = refL[p + W], rBR = refL[p + W + 1];
@@ -754,18 +818,20 @@ export function analyzeDartDifference(
       const gyR = -rTL - 2 * rT - rTR + rBL + 2 * rB + rBR;
       const refGrad = Math.hypot(gxR, gyR) * 0.25;
 
-      const cTL = curL[p - W - 1], cT = curL[p - W], cTR = curL[p - W + 1];
-      const cL = curL[p - 1], cR = curL[p + 1];
-      const cBL = curL[p + W - 1], cB = curL[p + W], cBR = curL[p + W + 1];
+      // Compute Sobel gradient difference in log-luminance space (invariant to multiplicative shadows)
+      const rlTL = refLogL[p - W - 1], rlT = refLogL[p - W], rlTR = refLogL[p - W + 1];
+      const rlL = refLogL[p - 1], rlR = refLogL[p + 1];
+      const rlBL = refLogL[p + W - 1], rlB = refLogL[p + W], rlBR = refLogL[p + W + 1];
+      const gxRL = -rlTL + rlTR - 2 * rlL + 2 * rlR - rlBL + rlBR;
+      const gyRL = -rlTL - 2 * rlT - rlTR + rlBL + 2 * rlB + rlBR;
 
-      const gxC = -cTL + cTR - 2 * cL + 2 * cR - cBL + cBR;
-      const gyC = -cTL - 2 * cT - cTR + cBL + 2 * cB + cBR;
+      const clTL = curLogL[p - W - 1], clT = curLogL[p - W], clTR = curLogL[p - W + 1];
+      const clL = curLogL[p - 1], clR = curLogL[p + 1];
+      const clBL = curLogL[p + W - 1], clB = curLogL[p + W], clBR = curLogL[p + W + 1];
+      const gxCL = -clTL + clTR - 2 * clL + 2 * clR - clBL + clBR;
+      const gyCL = -clTL - 2 * clT - clTR + clBL + 2 * clB + clBR;
 
-      // Normalize current gradient by local illuminance ratio alpha!
-      const invAlpha = 1 / Math.max(0.32, Math.min(1.5, alpha));
-      const dGx = gxC * invAlpha - gxR;
-      const dGy = gyC * invAlpha - gyR;
-      const gInnov = Math.hypot(dGx, dGy) * 0.25;
+      const gInnov = Math.hypot(gxCL - gxRL, gyCL - gyRL) * logScale;
       gradInnovation[p] = gInnov;
 
       const inScoringZone = SCORING_ROI_MASK[p] === 1;

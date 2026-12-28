@@ -885,6 +885,72 @@ describe('Pro Accuracy v2 — Stage 2 (ONNX DeepDarts/YOLO Pre/Post-Processing &
     expect(fused[0].backend).toBe('onnx');
     expect(fused[0].wireDistanceMm).toBeCloseTo(4.0, 1);
   });
+
+  it('accepts confident ONNX black-tip via barrel corridor (+parallaxDir) and filters knownTipsInTurn', () => {
+    const blackTip = polarToCanonical(0, 135); // Single 20 (matte-black sisal)
+    const oldTip = polarToCanonical(234, 166); // D16 already scored in current turn
+    const scale = DEEPDARTS_INPUT_SIZE / WARP_SIZE;
+    const meta = { scale, padX: 0, padY: 0, srcW: WARP_SIZE, srcH: WARP_SIZE };
+    const parallaxDir = { x: 1, y: 0 }; // tripod on left -> barrel leans +X
+
+    const conf = new Float32Array(WARP_SIZE * WARP_SIZE);
+    // ZERO confidence around blackTip itself (black point on black sisal)!
+    // Put barrel diff signal ~25 mm along +parallaxDir (outside 15 mm tip radius, inside 10..45 mm corridor)
+    for (let dy = -3; dy <= 3; dy++) {
+      for (let dx = 22; dx <= 29; dx++) {
+        const x = Math.round(blackTip.x) + dx;
+        const y = Math.round(blackTip.y) + dy;
+        conf[y * WARP_SIZE + x] = 0.72;
+      }
+    }
+    // Strong diff signal right on oldTip (should STILL be rejected by knownTipsInTurn!)
+    for (let dy = -4; dy <= 4; dy++) {
+      for (let dx = -4; dx <= 4; dx++) {
+        const x = Math.round(oldTip.x) + dx;
+        const y = Math.round(oldTip.y) + dy;
+        conf[y * WARP_SIZE + x] = 0.9;
+      }
+    }
+
+    const fakeAnalysis: ForegroundAnalysis = {
+      confidence: conf,
+      shadowMask: new Uint8Array(WARP_SIZE * WARP_SIZE),
+      gradInnovation: new Float32Array(WARP_SIZE * WARP_SIZE),
+      nccDissimilarity: new Float32Array(WARP_SIZE * WARP_SIZE),
+      refLuma: new Float32Array(WARP_SIZE * WARP_SIZE),
+      lumaDiff: new Float32Array(WARP_SIZE * WARP_SIZE),
+      alphaMap: new Float32Array(WARP_SIZE * WARP_SIZE),
+      shadowPixelsRejected: 12,
+      exposureGain: [1, 1, 1],
+      meanLuma: 65,
+      boardSimilarity: 0.95,
+      shiftApplied: { dx: 0, dy: 0 },
+    };
+
+    const boxes = [
+      { cx: blackTip.x * scale, cy: blackTip.y * scale, w: 16, h: 16, confidence: 0.62, classId: DART_TIP_CLASS_ID },
+      { cx: (oldTip.x + 3) * scale, cy: (oldTip.y - 2) * scale, w: 16, h: 16, confidence: 0.94, classId: DART_TIP_CLASS_ID },
+    ];
+
+    const fused = fuseOnnxTipsWithDiffMask(boxes, meta, fakeAnalysis, {
+      ringScale: 1.0,
+      maxDarts: 3,
+      parallaxDir,
+      knownTipsInTurn: [oldTip],
+    });
+    expect(fused.length).toBe(1);
+    expect(fused[0].score.label).toBe('20');
+    expect(Math.hypot(fused[0].tip.x - blackTip.x, fused[0].tip.y - blackTip.y)).toBeLessThan(0.5);
+
+    // Low-confidence box (< 0.45) with zero tip signal must NOT be rescued by barrel corridor
+    const lowConfFused = fuseOnnxTipsWithDiffMask(
+      [{ cx: blackTip.x * scale, cy: blackTip.y * scale, w: 16, h: 16, confidence: 0.35, classId: DART_TIP_CLASS_ID }],
+      meta,
+      fakeAnalysis,
+      { ringScale: 1.0, maxDarts: 3, parallaxDir, knownTipsInTurn: [oldTip] }
+    );
+    expect(lowConfFused.length).toBe(0);
+  });
 });
 
 describe('Pro Accuracy v2 — Stage 3 (Active Learning ZIP Exporter)', () => {
@@ -909,5 +975,201 @@ describe('Pro Accuracy v2 — Stage 3 (Active Learning ZIP Exporter)', () => {
   });
 });
 
+describe('CV stability & low-light regression fixes', () => {
+  it('detects darts cleanly in very dim high-ISO light (meanLuma ~40, noiseSigma ~9) with active NCC channel', () => {
+    const env = {
+      lightLevel: 0.28,
+      isoNoise: 9.0,
+      shadowAngleDeg: 35,
+      shadowStrength: 0.55,
+      shadowLengthScale: 1.2,
+      exposureShift: 1.08,
+      sideLampGradient: 0.25,
+    };
+    const board = generateSyntheticCanonicalBoard(
+      { lightLevel: env.lightLevel, sideLampGradient: env.sideLampGradient },
+      31415
+    );
+    const refStack = new FrameStacker();
+    for (let f = 0; f < 6; f++) {
+      refStack.addFrame(renderSimulatedDartsOnBoard(board, [], { ...env, exposureShift: 1.0 }, 10 + f));
+    }
+    const { rgb: refRGB, metrics } = refStack.finalize();
+    expect(metrics.meanLuma).toBeLessThan(55);
 
+    const target = polarToCanonical(0, 103); // T20
+    const dart = makeSimulatedDart(target, -55, 65, [242, 195, 50]);
+    const throwStack = new FrameStacker();
+    for (let f = 0; f < 6; f++) {
+      throwStack.addFrame(renderSimulatedDartsOnBoard(board, [dart], env, 100 + f));
+    }
+    const { rgb: currRGB } = throwStack.finalize();
 
+    const analysis = analyzeDartDifference(currRGB, refRGB, {
+      ...DEFAULT_DETECTION_CONFIG,
+      noiseSigma: 9.0,
+      stackedFrames: 6,
+      lowLightMode: true,
+    });
+
+    // NCC channel must remain active (not silenced by inflated nccVarFloor!)
+    let activeNccPx = 0;
+    for (let i = 0; i < analysis.nccDissimilarity.length; i++) {
+      if (analysis.nccDissimilarity[i] > 0.25) activeNccPx++;
+    }
+    expect(activeNccPx).toBeGreaterThan(20);
+
+    const det = locateDartTip(analysis, { ringScale: 1.0, blackPointsMode: true });
+    expect(det).not.toBeNull();
+    if (det) {
+      expect(det.score.label).toBe('T20');
+      expect(Math.hypot(det.tip.x - target.x, det.tip.y - target.y)).toBeLessThan(5.5);
+    }
+  });
+
+  it('does not falsely push a thin/silver steel tip over matte-black sisal via Stage 5B in dim light', () => {
+    const silverStyle = DART_STYLE_PRESETS[0]; // silver steel point
+    const env = {
+      lightLevel: 0.36,
+      isoNoise: 5.5,
+      shadowAngleDeg: 35,
+      shadowStrength: 0.5,
+      shadowLengthScale: 1.15,
+      exposureShift: 1.0,
+      sideLampGradient: 0.15,
+    };
+    const board = generateSyntheticCanonicalBoard(
+      { lightLevel: env.lightLevel, sideLampGradient: env.sideLampGradient },
+      27182
+    );
+    const cam = build3DSideTripodCamera({ yawDeg: -42, pitchDeg: -8, distanceMm: 830 });
+    const bundle = buildHomographyBundle(cam.pointsNorm, cam.frameW, cam.frameH)!;
+
+    // Aim at center of Single 20 (matte-black sisal)
+    const target = polarToCanonical(0, 135);
+    const proj = cam.projectDartToCanonical(target, 140);
+    const dart = makeSimulatedDart(
+      target,
+      proj.leanAngleDeg,
+      proj.lengthMm,
+      silverStyle.flightColor,
+      silverStyle
+    );
+
+    const throwStack = new FrameStacker();
+    for (let f = 0; f < 6; f++) {
+      throwStack.addFrame(renderSimulatedDartsOnBoard(board, [dart], env, 200 + f));
+    }
+    const { rgb: currRGB, metrics } = throwStack.finalize();
+
+    const analysis = analyzeDartDifference(currRGB, board, {
+      ...DEFAULT_DETECTION_CONFIG,
+      noiseSigma: metrics.noiseSigma,
+      stackedFrames: 6,
+      lowLightMode: true,
+      blackPointsMode: true,
+    });
+
+    const detBlackOn = locateDartTip(analysis, {
+      ringScale: 1.0,
+      parallaxDir: bundle.parallaxDir,
+      perspectiveSkew: bundle.perspectiveSkew,
+      blackPointsMode: true,
+    });
+    const detBlackOff = locateDartTip(analysis, {
+      ringScale: 1.0,
+      parallaxDir: bundle.parallaxDir,
+      perspectiveSkew: bundle.perspectiveSkew,
+      blackPointsMode: false,
+    });
+
+    expect(detBlackOn).not.toBeNull();
+    expect(detBlackOff).not.toBeNull();
+    if (detBlackOn && detBlackOff) {
+      expect(detBlackOn.score.label).toBe('20');
+      // Stage 5B must NOT shift the thin silver point significantly ahead
+      const shift = Math.hypot(detBlackOn.tip.x - detBlackOff.tip.x, detBlackOn.tip.y - detBlackOff.tip.y);
+      expect(shift).toBeLessThan(3.0);
+    }
+  });
+
+  it('does not blend an undetected localized dart (changedPx 45..16000) into currentStepRef or emptyBoardRef', () => {
+    const cleanBoard = generateSyntheticCanonicalBoard({ lightLevel: 0.55 }, 6060);
+    const tracker = new DartVisionTracker({
+      onDartDetected: () => undefined,
+      onPulloutDetected: () => undefined,
+      onReferenceCaptured: () => undefined,
+    });
+    tracker.setReferenceDirectly(cleanBoard, {
+      meanLuma: 88,
+      noiseSigma: 3.0,
+      isLowLight: false,
+      sideGradientRatio: 1.1,
+      qualityScore: 88,
+      statusLabel: 'Dobre',
+      recommendedProfile: 'Dobre · stacking 3 kl.',
+    });
+
+    // Paint a compact 8x8 high-contrast patch (64 px > 45 px, < 16000 px) that fails dart length guard (< 11 mm)
+    const patchFrame = new Float32Array(cleanBoard);
+    const W = 440;
+    for (let y = 113; y < 121; y++) {
+      for (let x = 216; x < 224; x++) {
+        const i = (y * W + x) * 3;
+        patchFrame[i] = 250;
+        patchFrame[i + 1] = 250;
+        patchFrame[i + 2] = 250;
+      }
+    }
+
+    const res = tracker.evaluateSettledFrame(patchFrame, 1000);
+    expect(res).toBeNull();
+
+    // Reference inside the patch area must remain UNCHANGED (not blended with 60% of patchFrame!)
+    const ctx = tracker.getDetectionContext();
+    expect(ctx.currentStepRef).not.toBeNull();
+    expect(ctx.emptyBoardRef).not.toBeNull();
+    const checkIdx = (117 * W + 220) * 3;
+    expect(Math.abs((ctx.currentStepRef?.[checkIdx] ?? 0) - cleanBoard[checkIdx])).toBeLessThan(0.01);
+    expect(Math.abs((ctx.emptyBoardRef?.[checkIdx] ?? 0) - cleanBoard[checkIdx])).toBeLessThan(0.01);
+  });
+
+  it('prevents false mid-turn pullout after dart 1 when there was no hand motion', () => {
+    const cleanBoard = generateSyntheticCanonicalBoard({ lightLevel: 0.52 }, 7070);
+    let pulloutFired = false;
+    const detected: string[] = [];
+
+    const tracker = new DartVisionTracker({
+      onDartDetected: (d) => detected.push(d.score.label),
+      onPulloutDetected: () => {
+        pulloutFired = true;
+      },
+      onReferenceCaptured: () => undefined,
+    });
+    tracker.setReferenceDirectly(cleanBoard);
+
+    const env = {
+      lightLevel: 0.52,
+      isoNoise: 2.0,
+      shadowAngleDeg: 35,
+      shadowStrength: 0.48,
+      shadowLengthScale: 1.15,
+      exposureShift: 1.0,
+    };
+
+    const d1 = makeSimulatedDart(polarToCanonical(0, 103), -55, 62, [235, 60, 50]); // T20
+    tracker.evaluateSettledFrame(renderSimulatedDartsOnBoard(cleanBoard, [d1], env, 1), 1000);
+    expect(detected).toEqual(['T20']);
+    expect(tracker.getState()).toBe('IDLE_READY');
+
+    // Single sudden empty-looking frame with NO prior hand motion must NOT immediately fire pullout
+    tracker.evaluateSettledFrame(cleanBoard, 2000);
+    expect(pulloutFired).toBe(false);
+    expect(tracker.getDetectionContext().dartCountOnBoard).toBe(1);
+
+    // Only a SECOND consecutive very clean confirmation (boardSimilarity >= 0.94 && scoringActivePx < 140) fires pullout
+    tracker.evaluateSettledFrame(cleanBoard, 3000);
+    expect(pulloutFired).toBe(true);
+    expect(tracker.getDetectionContext().dartCountOnBoard).toBe(0);
+  });
+});

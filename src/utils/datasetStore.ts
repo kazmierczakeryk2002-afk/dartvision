@@ -10,6 +10,8 @@ import { buildZipArchive, type ZipFileEntry } from './zipBuilder';
 const DB_NAME = 'dartvision-dataset-v1';
 const STORE_NAME = 'samples';
 
+export type TipAccuracy = 'exact_verified' | 'predicted_accepted' | 'keypad_approx';
+
 export interface TrainingSampleRecord {
   id: string;
   timestamp: number;
@@ -18,6 +20,8 @@ export interface TrainingSampleRecord {
   correctedTip: Point2D;
   correctedLabel: string;
   correctedScore: DartScoreResult;
+  allTipsOnBoard: Point2D[];
+  tipAccuracy: TipAccuracy;
   wireDistanceMm: number;
   confidence: number;
   parallaxDir: Point2D | null;
@@ -191,6 +195,12 @@ export async function exportSamplesAsZip(): Promise<{
     entries.push({ path: beforePath, data: beforeBuf });
     entries.push({ path: afterPath, data: afterBuf });
 
+    const allTips =
+      Array.isArray(s.allTipsOnBoard) && s.allTipsOnBoard.length > 0
+        ? s.allTipsOnBoard
+        : [s.correctedTip];
+    const tipAccuracy: TipAccuracy = s.tipAccuracy ?? 'predicted_accepted';
+
     annotations.push({
       id: s.id,
       timestamp: s.timestamp,
@@ -204,6 +214,12 @@ export async function exportSamplesAsZip(): Promise<{
         x: Number((s.correctedTip.x / WARP_SIZE).toFixed(6)),
         y: Number((s.correctedTip.y / WARP_SIZE).toFixed(6)),
       },
+      allTipsOnBoard: allTips,
+      allTipsOnBoardNorm: allTips.map((pt) => ({
+        x: Number((pt.x / WARP_SIZE).toFixed(6)),
+        y: Number((pt.y / WARP_SIZE).toFixed(6)),
+      })),
+      tipAccuracy,
       correctedLabel: s.correctedLabel,
       wireDistanceMm: Number(s.wireDistanceMm.toFixed(2)),
       confidence: Number(s.confidence.toFixed(3)),
@@ -215,7 +231,7 @@ export async function exportSamplesAsZip(): Promise<{
 
   const manifest = JSON.stringify(
     {
-      schema: 'dartvision-active-learning-v1',
+      schema: 'dartvision-active-learning-v2',
       exportedAt: new Date().toISOString(),
       canonicalSize: WARP_SIZE,
       sampleCount: samples.length,

@@ -146,6 +146,7 @@ async function handleFrame(payload: WorkerFramePayload): Promise<void> {
         perspectiveSkew: ctx.perspectiveSkew,
         confidenceThreshold: confThresh,
         maxDarts: slotsLeft,
+        knownTipsInTurn: ctx.knownTipsInTurn,
       });
       tracker.evaluateMultiFrameSettled(
         pending.frames,
