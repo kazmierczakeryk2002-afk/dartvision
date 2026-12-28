@@ -287,7 +287,11 @@ export class VisionWorkerClient {
         payload.roiCanonicalToSrc,
         this.fallbackWarpRGB
       );
-      this.fallbackTracker.processCanonicalFrame(this.fallbackWarpRGB, payload.nowMs);
+      this.fallbackTracker.processCanonicalFrame(
+        this.fallbackWarpRGB,
+        payload.nowMs,
+        payload.isHighRes
+      );
       this._wantsHighRes = this.fallbackTracker.wantsHighResFrame();
       if (payload.wantPreview) {
         const n = WARP_SIZE * WARP_SIZE;

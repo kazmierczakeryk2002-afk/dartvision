@@ -63,6 +63,7 @@ export class DartVisionTracker {
   private emptyBoardRef: Float32Array | null = null;
   private currentStepRef: Float32Array | null = null;
   private prevLiveFrame: Float32Array | null = null;
+  private prevLiveIsHighRes: boolean | null = null;
   private settleFrames: Float32Array[] = [];
   private stackAnchorFrame: Float32Array | null = null;
   private lastBeforeRef: Float32Array | null = null;
@@ -73,6 +74,7 @@ export class DartVisionTracker {
   private stacker = new FrameStacker();
   private calmFramesCount = 0;
   private motionFramesCount = 0;
+  private motionTriggerStreak = 0;
   private waitPulloutCalmTicks = 0;
   private midTurnCleanStreak = 0;
   private idleLightingTicks = 0;
@@ -142,6 +144,7 @@ export class DartVisionTracker {
       this.state = 'MOTION';
       this.motionFramesCount = 1;
       this.calmFramesCount = 0;
+      this.motionTriggerStreak = 0;
     }
   }
 
@@ -158,6 +161,8 @@ export class DartVisionTracker {
     this.midTurnCleanStreak = 0;
     this.calmFramesCount = 0;
     this.motionFramesCount = 0;
+    this.motionTriggerStreak = 0;
+    this.prevLiveIsHighRes = null;
     this.stackAnchorFrame = null;
   }
 
@@ -166,12 +171,14 @@ export class DartVisionTracker {
     this.emptyBoardRef = new Float32Array(refRGB);
     this.currentStepRef = new Float32Array(refRGB);
     this.prevLiveFrame = new Float32Array(refRGB);
+    this.prevLiveIsHighRes = null;
     this.dartCountOnBoard = 0;
     this.knownTipsInTurn = [];
     this.turnLockedComplete = false;
     this.hadLargeMotion = false;
     this.waitPulloutCalmTicks = 0;
     this.midTurnCleanStreak = 0;
+    this.motionTriggerStreak = 0;
     this.stackAnchorFrame = null;
     this.state = 'IDLE_READY';
     if (metrics) {
@@ -195,6 +202,7 @@ export class DartVisionTracker {
     this.turnLockedComplete = turnComplete;
     this.calmFramesCount = 0;
     this.motionFramesCount = 0;
+    this.motionTriggerStreak = 0;
     this.waitPulloutCalmTicks = 0;
     this.midTurnCleanStreak = 0;
     this.stackAnchorFrame = null;
@@ -235,6 +243,7 @@ export class DartVisionTracker {
     this.midTurnCleanStreak = 0;
     this.calmFramesCount = 0;
     this.motionFramesCount = 0;
+    this.motionTriggerStreak = 0;
     this.stackAnchorFrame = null;
     this.stacker.reset();
 
@@ -298,8 +307,14 @@ export class DartVisionTracker {
 
   /**
    * Process one canonical 440x440 RGB frame from the live camera or simulator.
+   * Pass `isHighRes=false` for low-res 384px motion-watch frames so transitions between
+   * low-res and 1080p ROI never trigger false "Wykryto ruch..." loops or blur the 1080p ref.
    */
-  processCanonicalFrame(currRGB: Float32Array, nowMs = performance.now()): void {
+  processCanonicalFrame(
+    currRGB: Float32Array,
+    nowMs = performance.now(),
+    isHighRes = true
+  ): void {
     // 1. Reference capture phase: stack N frames and auto-calibrate CV for exact room conditions!
     if (this.state === 'CALIBRATING_REF') {
       this.stacker.addFrame(currRGB);
@@ -308,6 +323,8 @@ export class DartVisionTracker {
         this.emptyBoardRef = rgb;
         this.currentStepRef = new Float32Array(rgb);
         this.prevLiveFrame = new Float32Array(currRGB);
+        this.prevLiveIsHighRes = isHighRes;
+        this.motionTriggerStreak = 0;
         this.lighting = metrics;
         this.config = buildAutoCalibratedConfig(metrics);
         this.state = 'IDLE_READY';
@@ -319,6 +336,31 @@ export class DartVisionTracker {
 
     if (this.state === 'NEEDS_REFERENCE' || !this.emptyBoardRef || !this.currentStepRef) {
       this.prevLiveFrame = new Float32Array(currRGB);
+      this.prevLiveIsHighRes = isHighRes;
+      this.emitTelemetry(0, nowMs);
+      return;
+    }
+
+    // 1B. Resolution-switch guard (Dual-Resolution 384p <-> 1080p ROI):
+    // NEVER compute motion energy between a blurry 384p frame and a sharp 1080p ROI crop!
+    // Doing so lights up every wire/number ring and traps the tracker in an infinite MOTION blink loop.
+    const resChanged = this.prevLiveIsHighRes !== null && this.prevLiveIsHighRes !== isHighRes;
+    if (resChanged) {
+      if (!this.prevLiveFrame) this.prevLiveFrame = new Float32Array(currRGB.length);
+      this.prevLiveFrame.set(currRGB);
+      this.prevLiveIsHighRes = isHighRes;
+      this.motionTriggerStreak = 0;
+
+      // When entering STABILIZING and the FIRST crisp 1080p frame arrives,
+      // discard the previous low-res entry frame and start a pure 1080p stack!
+      if (this.state === 'STABILIZING' && isHighRes) {
+        this.stacker.reset();
+        const { aligned } = alignFrameToRef(currRGB, this.currentStepRef);
+        this.stackAnchorFrame = new Float32Array(aligned);
+        this.settleFrames = [new Float32Array(aligned)];
+        this.stacker.addFrame(aligned);
+      }
+
       this.emitTelemetry(0, nowMs);
       return;
     }
@@ -330,10 +372,13 @@ export class DartVisionTracker {
 
     if (!this.prevLiveFrame) this.prevLiveFrame = new Float32Array(currRGB.length);
     this.prevLiveFrame.set(currRGB);
+    this.prevLiveIsHighRes = isHighRes;
 
-    const motionThresh = Math.max(3.1, this.lighting.noiseSigma * 0.85);
-    const calmThresh = Math.max(2.3, this.lighting.noiseSigma * 0.65);
+    const motionThresh = Math.max(3.4, this.lighting.noiseSigma * 0.9);
+    const calmThresh = Math.max(2.5, this.lighting.noiseSigma * 0.68);
     const isMoving = motion.meanAbsDiff > motionThresh || motion.changedFraction > 0.022;
+    const immediateMotion =
+      motion.changedFraction > 0.022 || motion.meanAbsDiff > motionThresh * 1.35;
 
     // Track large hand/arm occlusion when darts are on the board (strong signal of dart pullout)
     if ((this.dartCountOnBoard > 0 || this.turnLockedComplete) && motion.changedFraction > 0.085) {
@@ -345,19 +390,25 @@ export class DartVisionTracker {
 
     if (this.state === 'IDLE_READY' || this.state === 'WAIT_PULLOUT') {
       if (isMoving) {
-        this.state = 'MOTION';
-        this.motionFramesCount = 1;
-        this.calmFramesCount = 0;
-        this.waitPulloutCalmTicks = 0;
-        this.stackAnchorFrame = null;
-        this.stacker.reset();
-        this.settleFrames = [];
+        this.motionTriggerStreak++;
+        // Real darts / hand motion trigger immediately; borderline meanAbsDiff shimmer requires 2 frames
+        if (immediateMotion || this.motionTriggerStreak >= 2) {
+          this.state = 'MOTION';
+          this.motionFramesCount = this.motionTriggerStreak;
+          this.motionTriggerStreak = 0;
+          this.calmFramesCount = 0;
+          this.waitPulloutCalmTicks = 0;
+          this.stackAnchorFrame = null;
+          this.stacker.reset();
+          this.settleFrames = [];
+        }
       } else {
+        this.motionTriggerStreak = 0;
         // Periodic empty-board verification while waiting for pullout:
         // guarantees we NEVER remain stuck on "Wyjmij lotki" even if pullout motion was slow or missed!
         if (this.state === 'WAIT_PULLOUT' && this.autoPulloutEnabled) {
           this.waitPulloutCalmTicks++;
-          if (this.waitPulloutCalmTicks >= 18) {
+          if (this.waitPulloutCalmTicks >= 18 && isHighRes) {
             this.waitPulloutCalmTicks = 0;
             if (this.checkPulloutOnly(currRGB, nowMs)) {
               return;
@@ -365,12 +416,12 @@ export class DartVisionTracker {
           }
         }
 
-        // Periodically refresh live meanLuma / noiseSigma via gentle EMA during calm frames
-        if (this.state === 'IDLE_READY' && motion.meanAbsDiff < calmThresh) {
+        // Periodically refresh live meanLuma / noiseSigma ONLY on full-res frames
+        // (downscaled 384p frames artificially suppress noiseSigma, causing false triggers on 1080p!)
+        if (this.state === 'IDLE_READY' && isHighRes && motion.meanAbsDiff < calmThresh) {
           this.idleLightingTicks++;
           if (this.idleLightingTicks >= 15) {
             this.idleLightingTicks = 0;
-            // Sample sparse scoring-zone luma for live brightness tracking
             let lSum = 0;
             let lCnt = 0;
             for (let y = 60; y < WARP_SIZE - 60; y += 16) {
@@ -382,7 +433,7 @@ export class DartVisionTracker {
               }
             }
             const liveLuma = lCnt > 0 ? lSum / lCnt : this.lighting.meanLuma;
-            const liveSigmaEst = Math.max(1.2, Math.min(18.0, motion.meanAbsDiff * 1.25));
+            const liveSigmaEst = Math.max(2.0, Math.min(18.0, motion.meanAbsDiff * 1.25));
             const nextLuma = this.lighting.meanLuma * 0.88 + liveLuma * 0.12;
             const nextSigma = this.lighting.noiseSigma * 0.90 + liveSigmaEst * 0.10;
             const isLowLight = nextLuma < 72 || nextSigma > 6.5;
@@ -397,9 +448,9 @@ export class DartVisionTracker {
           }
         }
 
-        // Safe EMA ambient adaptation ONLY when very calm (< 0.75 * calmThresh) and
-        // after sub-pixel vibration alignment so tripod jitter never blurs wires!
-        if (motion.meanAbsDiff < calmThresh * 0.75) {
+        // Safe EMA ambient adaptation ONLY on sharp High-Res frames when very calm (< 0.75 * calmThresh)
+        // and after sub-pixel vibration alignment so tripod jitter or 384p blur never degrades wires!
+        if (isHighRes && motion.meanAbsDiff < calmThresh * 0.75) {
           const { aligned } = alignFrameToRef(currRGB, this.currentStepRef);
           const alpha = 0.012;
           const invAlpha = 1 - alpha;
@@ -444,12 +495,13 @@ export class DartVisionTracker {
         }
       }
     } else if (this.state === 'STABILIZING') {
-      if (isMoving && motion.changedFraction > 0.036) {
+      if (isMoving && motion.changedFraction > 0.042) {
         // Fast thrower launched the next dart mid-stacking! Re-enter MOTION cleanly;
         // once settled, locateDartsInFrame() will score BOTH darts simultaneously!
         this.state = 'MOTION';
         this.motionFramesCount = 1;
         this.calmFramesCount = 0;
+        this.motionTriggerStreak = 0;
         this.stackAnchorFrame = null;
         this.stacker.reset();
         this.settleFrames = [];

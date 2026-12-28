@@ -121,7 +121,7 @@ async function handleFrame(payload: WorkerFramePayload): Promise<void> {
 
   const useOnnx = hybridDetector.wantsHighRes640();
   tracker.setDeferEvaluation(useOnnx);
-  tracker.processCanonicalFrame(warpRGB, nowMs);
+  tracker.processCanonicalFrame(warpRGB, nowMs, isHighRes);
 
   const pending = tracker.consumePendingEvaluation();
   if (pending && useOnnx) {

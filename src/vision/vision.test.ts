@@ -1172,4 +1172,100 @@ describe('CV stability & low-light regression fixes', () => {
     expect(pulloutFired).toBe(true);
     expect(tracker.getDetectionContext().dartCountOnBoard).toBe(0);
   });
+
+  it('never blinks into MOTION on Dual-Resolution switches (384p low-res <-> 1080p ROI)', () => {
+    const sharpBoard = generateSyntheticCanonicalBoard({ lightLevel: 0.65 }, 9090);
+    // Simulate a 384p blurry / slightly shifted frame compared to crisp 1080p ROI
+    const W = 440;
+    const blurryLowRes = new Float32Array(sharpBoard.length);
+    for (let y = 0; y < W; y++) {
+      const sy = Math.min(W - 1, Math.max(0, y + 1));
+      for (let x = 0; x < W; x++) {
+        const sx = Math.min(W - 1, Math.max(0, x + 1));
+        const sx2 = Math.min(W - 1, x + 2);
+        const i = (y * W + x) * 3;
+        const a = (sy * W + sx) * 3;
+        const b = (sy * W + sx2) * 3;
+        blurryLowRes[i] = (sharpBoard[a] + sharpBoard[b]) * 0.5;
+        blurryLowRes[i + 1] = (sharpBoard[a + 1] + sharpBoard[b + 1]) * 0.5;
+        blurryLowRes[i + 2] = (sharpBoard[a + 2] + sharpBoard[b + 2]) * 0.5;
+      }
+    }
+
+    const detected: string[] = [];
+    const tracker = new DartVisionTracker({
+      onDartDetected: (d) => detected.push(d.score.label),
+      onPulloutDetected: () => undefined,
+      onReferenceCaptured: () => undefined,
+    });
+    tracker.setReferenceDirectly(sharpBoard);
+
+    // 1. Alternating high-res & blurry low-res frames must NEVER blink into MOTION!
+    let t = 1000;
+    for (let k = 0; k < 10; k++) {
+      tracker.processCanonicalFrame(k % 2 === 0 ? sharpBoard : blurryLowRes, t, k % 2 === 0);
+      expect(tracker.getState()).toBe('IDLE_READY');
+      t += 33;
+    }
+
+    // 2. Sharp emptyBoardRef must stay uncorrupted by blurry low-res frames
+    const ctx = tracker.getDetectionContext();
+    const checkIdx = (117 * W + 220) * 3;
+    expect(Math.abs((ctx.emptyBoardRef?.[checkIdx] ?? 0) - sharpBoard[checkIdx])).toBeLessThan(0.01);
+
+    // 3. Real dart thrown while in low-res watch mode -> transitions cleanly to STABILIZING (high-res) & scores T20!
+    const env = {
+      lightLevel: 0.65,
+      isoNoise: 2.0,
+      shadowAngleDeg: 35,
+      shadowStrength: 0.45,
+      shadowLengthScale: 1.1,
+      exposureShift: 1.0,
+    };
+    const d1 = makeSimulatedDart(polarToCanonical(0, 103), -55, 62, [240, 200, 50]);
+    const sharpWithDart = renderSimulatedDartsOnBoard(sharpBoard, [d1], env, 1);
+    const blurryWithDart = new Float32Array(sharpWithDart.length);
+    for (let y = 0; y < W; y++) {
+      const sy = Math.min(W - 1, y + 1);
+      for (let x = 0; x < W; x++) {
+        const sx = Math.min(W - 1, x + 1);
+        const sx2 = Math.min(W - 1, x + 2);
+        const i = (y * W + x) * 3;
+        const a = (sy * W + sx) * 3;
+        const b = (sy * W + sx2) * 3;
+        blurryWithDart[i] = (sharpWithDart[a] + sharpWithDart[b]) * 0.5;
+        blurryWithDart[i + 1] = (sharpWithDart[a + 1] + sharpWithDart[b + 1]) * 0.5;
+        blurryWithDart[i + 2] = (sharpWithDart[a + 2] + sharpWithDart[b + 2]) * 0.5;
+      }
+    }
+
+    // Simulate realistic throw: low-res watch mode -> brief dart/hand motion frame -> dart stuck on T20
+    const blurryFlight = new Float32Array(blurryLowRes);
+    for (let y = 70; y < 180; y++) {
+      for (let x = 180; x < 260; x++) {
+        const i = (y * W + x) * 3;
+        blurryFlight[i] = 220;
+        blurryFlight[i + 1] = 170;
+        blurryFlight[i + 2] = 120;
+      }
+    }
+    tracker.processCanonicalFrame(blurryLowRes, (t += 33), false);
+    tracker.processCanonicalFrame(blurryFlight, (t += 33), false);
+    expect(tracker.getState()).toBe('MOTION');
+
+    // Dart lands and stays still for 4 low-res frames -> enters STABILIZING (wants high-res!)
+    tracker.processCanonicalFrame(blurryWithDart, (t += 33), false); // settles vs flight (still moving)
+    tracker.processCanonicalFrame(blurryWithDart, (t += 33), false); // calm #1
+    tracker.processCanonicalFrame(blurryWithDart, (t += 33), false); // calm #2
+    tracker.processCanonicalFrame(blurryWithDart, (t += 33), false); // calm #3 -> STABILIZING
+    expect(tracker.getState()).toBe('STABILIZING');
+    expect(tracker.wantsHighResFrame()).toBe(true);
+
+    // Feed crisp high-res frames during STABILIZING: must NOT kick back to MOTION and must detect T20!
+    for (let f = 0; f < 6 && detected.length === 0; f++) {
+      tracker.processCanonicalFrame(sharpWithDart, (t += 33), true);
+      expect(tracker.getState()).not.toBe('MOTION');
+    }
+    expect(detected).toEqual(['T20']);
+  });
 });
