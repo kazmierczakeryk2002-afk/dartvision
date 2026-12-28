@@ -180,31 +180,118 @@ export function buildHomographyBundle(
   };
 }
 
+export interface SourceRoiRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 /**
- * Warp a source RGBA frame into a canonical WARP_SIZE x WARP_SIZE RGB Float32 buffer (3 channels, 0..255)
- * using bilinear interpolation. Reusing an output buffer avoids GC pauses on mobile Safari/Chrome.
+ * Compute the integer bounding rectangle in source video coordinates covering
+ * the canonical board area (with optional padding), clamped to [0..srcW] x [0..srcH].
  */
-export function warpFrameToCanonicalRGB(
+export function computeBoardSourceRoi(
+  canonicalToSrc: Matrix3x3,
+  srcW: number,
+  srcH: number,
+  padPx = 12
+): SourceRoiRect {
+  const half = WARP_SIZE / 2;
+  const samplePts: readonly Point2D[] = [
+    { x: 0, y: 0 },
+    { x: half, y: 0 },
+    { x: WARP_SIZE, y: 0 },
+    { x: WARP_SIZE, y: half },
+    { x: WARP_SIZE, y: WARP_SIZE },
+    { x: half, y: WARP_SIZE },
+    { x: 0, y: WARP_SIZE },
+    { x: 0, y: half },
+  ];
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  for (const pt of samplePts) {
+    const src = applyHomography(canonicalToSrc, pt);
+    if (!Number.isFinite(src.x) || !Number.isFinite(src.y)) continue;
+    if (src.x < minX) minX = src.x;
+    if (src.y < minY) minY = src.y;
+    if (src.x > maxX) maxX = src.x;
+    if (src.y > maxY) maxY = src.y;
+  }
+
+  if (!Number.isFinite(minX) || !Number.isFinite(maxX)) {
+    return { x: 0, y: 0, width: Math.max(2, srcW), height: Math.max(2, srcH) };
+  }
+
+  const x0 = Math.max(0, Math.floor(minX - padPx));
+  const y0 = Math.max(0, Math.floor(minY - padPx));
+  const x1 = Math.min(srcW, Math.ceil(maxX + padPx));
+  const y1 = Math.min(srcH, Math.ceil(maxY + padPx));
+
+  const width = Math.max(2, Math.min(srcW - x0, x1 - x0));
+  const height = Math.max(2, Math.min(srcH - y0, y1 - y0));
+
+  return { x: x0, y: y0, width, height };
+}
+
+/**
+ * Exact projective shift of canonicalToSrc so it indexes into a cropped ROI
+ * whose top-left corner in the original full-resolution frame is (roiX, roiY).
+ */
+export function offsetHomographyForRoi(
+  canonicalToSrc: Matrix3x3,
+  roiX: number,
+  roiY: number
+): Matrix3x3 {
+  const [h0, h1, h2, h3, h4, h5, h6, h7, h8] = canonicalToSrc;
+  return [
+    h0 - roiX * h6,
+    h1 - roiX * h7,
+    h2 - roiX * h8,
+    h3 - roiY * h6,
+    h4 - roiY * h7,
+    h5 - roiY * h8,
+    h6,
+    h7,
+    h8,
+  ];
+}
+
+/**
+ * Warp a source RGBA frame into a square outSize x outSize RGB Float32 buffer (3 channels, 0..255)
+ * representing the same canonical [0..WARP_SIZE] board plane using bilinear interpolation.
+ */
+export function warpFrameToSizeRGB(
   srcRGBA: Uint8ClampedArray | Uint8Array,
   srcW: number,
   srcH: number,
   canonicalToSrc: Matrix3x3,
+  outSize: number,
   outRGB?: Float32Array
 ): Float32Array {
-  const size = WARP_SIZE;
-  const rgb = outRGB ?? new Float32Array(size * size * 3);
+  const rgb =
+    outRGB && outRGB.length === outSize * outSize * 3
+      ? outRGB
+      : new Float32Array(outSize * outSize * 3);
   const [h0, h1, h2, h3, h4, h5, h6, h7, h8] = canonicalToSrc;
 
+  const scale = WARP_SIZE / outSize;
   const maxX = srcW - 2;
   const maxY = srcH - 2;
 
   let dstIdx = 0;
-  for (let y = 0; y < size; y++) {
+  for (let oy = 0; oy < outSize; oy++) {
+    const y = oy * scale;
     const h1y = h1 * y + h2;
     const h4y = h4 * y + h5;
     const h7y = h7 * y + h8;
 
-    for (let x = 0; x < size; x++) {
+    for (let ox = 0; ox < outSize; ox++) {
+      const x = ox * scale;
       const w = h6 * x + h7y;
       const invW = 1 / w;
       const sx = (h0 * x + h1y) * invW;
@@ -254,4 +341,18 @@ export function warpFrameToCanonicalRGB(
   }
 
   return rgb;
+}
+
+/**
+ * Warp a source RGBA frame into a canonical WARP_SIZE x WARP_SIZE RGB Float32 buffer (3 channels, 0..255)
+ * using bilinear interpolation. Reusing an output buffer avoids GC pauses on mobile Safari/Chrome.
+ */
+export function warpFrameToCanonicalRGB(
+  srcRGBA: Uint8ClampedArray | Uint8Array,
+  srcW: number,
+  srcH: number,
+  canonicalToSrc: Matrix3x3,
+  outRGB?: Float32Array
+): Float32Array {
+  return warpFrameToSizeRGB(srcRGBA, srcW, srcH, canonicalToSrc, WARP_SIZE, outRGB);
 }

@@ -4,6 +4,7 @@ import {
   type Point2D,
   WARP_CENTER,
   WARP_SIZE,
+  computeWireProximity,
   scoreFromCanonicalPoint,
 } from './boardGeometry';
 import type { ForegroundAnalysis } from './shadowInvariant';
@@ -19,6 +20,14 @@ export interface DartDetection {
   score: DartScoreResult;
   /** Which cue dominated tip-vs-flight disambiguation (useful for diagnostics) */
   tipDisambiguation: 'taper' | 'parallax' | 'boundary' | 'combined';
+  /** Distance (mm) to the nearest radial or circular wire */
+  wireDistanceMm: number;
+  /** Top 2 neighboring fields for one-tap correction on close/ambiguous darts */
+  neighborCandidates: DartScoreResult[];
+  /** Number of settled frames agreeing on this detection (multi-frame consensus) */
+  frameVotes?: number;
+  /** Backend that produced this detection */
+  backend?: 'heuristic' | 'onnx' | 'hybrid';
 }
 
 interface ComponentStats {
@@ -42,17 +51,19 @@ interface ComponentStats {
 function buildCleanBinaryMask(
   confidence: Float32Array,
   gradInnovation: Float32Array,
-  threshold: number
+  threshold: number,
+  lumaScale = 1.0
 ): Uint8Array {
   const W = WARP_SIZE;
   const raw = new Uint8Array(W * W);
 
   // Hysteresis thresholding: strong core pixels (> threshold) + weak edge-supported tip pixels
   const weakThresh = threshold * 0.62;
+  const weakGradThresh = 15 * lumaScale;
   for (let i = 0; i < raw.length; i++) {
     if (confidence[i] >= threshold) {
       raw[i] = 2; // strong
-    } else if (confidence[i] >= weakThresh || (confidence[i] >= threshold * 0.45 && gradInnovation[i] > 16)) {
+    } else if (confidence[i] >= weakThresh || (confidence[i] >= threshold * 0.45 && gradInnovation[i] > weakGradThresh)) {
       raw[i] = 1; // weak candidate (e.g. thin steel point)
     }
   }
@@ -377,7 +388,8 @@ function analyzeSingleDartCluster(
   }
   const meanGrad = gradSum / Math.max(1, dart.pixels.length);
   const meanConf = dart.weightSum / Math.max(1, dart.pixels.length);
-  if (strongCorePx < 24 || (meanGrad < 10.5 && meanConf < 0.48)) return null;
+  const lumaScaleGuard = Math.max(0.45, Math.min(1.15, analysis.meanLuma / 105));
+  if (strongCorePx < 24 || (meanGrad < 9.5 * lumaScaleGuard && meanConf < 0.48)) return null;
 
   // 1. Weighted PCA to find principal axis u = (ux, uy) and perpendicular v = (-uy, ux)
   let cxx = 0,
@@ -703,12 +715,17 @@ function analyzeSingleDartCluster(
 
   if (validTips.length < 3) return null;
 
-  const topK = Math.min(3, validTips.length);
+  // Narrow centerline corridor (|perp| <= 3.0 px, fallback to <= 5.5 px if empty) so side cast
+  // shadows along the barrel flank never bias the ray-tracer starting point!
+  const tightTips = validTips.filter((p) => Math.abs(p.perp) <= 3.0);
+  const centerTips = tightTips.length >= 3 ? tightTips : validTips;
+
+  const topK = Math.min(3, centerTips.length);
   let tipT = 0;
   let tipW = 0;
   let tipPerp = 0;
   for (let i = 0; i < topK; i++) {
-    const item = validTips[i];
+    const item = centerTips[i];
     const w = Math.max(0.2, item.w);
     tipT += item.t * w;
     tipPerp += item.perp * w;
@@ -744,12 +761,11 @@ function analyzeSingleDartCluster(
   //      by shadow suppression. Probing strictly along the known 1D barrel axis (refUx, refUy) and comparing
   //      the centerline against flanking sisal at ±5px recovers the exact dark trough while rejecting broad shadows!
   //  (b) Over Matte-Black sisal (Single 20, 18, 13, 10, 2, 3, 7, 8, 14, 12): a black point has ~0 contrast
-  //      against black sisal, leaving a blunt barrel nose (>= 4.2px wide). We project the physically expected
-  //      exposed point (~21% of visible barrel+flight) along the exact centerline, stopping before any bright
-  //      segment/wire unless a dark trough confirms the point crossed into it!
+  //      against black sisal, leaving a blunt barrel nose (>= 4.0px wide). We project at most 18mm blind
+  //      along the exact centerline, stopping before any bright segment/wire unless a dark trough confirms it!
   if (options.blackPointsMode !== false && preTraceLen >= 14) {
     const { refLuma, lumaDiff, alphaMap, meanLuma } = analysis;
-    const lumaScale = Math.max(0.52, Math.min(1.15, meanLuma / 105));
+    const lumaScale = Math.max(0.45, Math.min(1.15, meanLuma / 105));
     const perpX = -refUy;
     const perpY = refUx;
 
@@ -824,14 +840,25 @@ function analyzeSingleDartCluster(
     let noseMinP = Infinity;
     let noseMaxP = -Infinity;
     let noseCount = 0;
+    let tipEndMinP = Infinity;
+    let tipEndMaxP = -Infinity;
+    let tipEndCount = 0;
     for (let i = 0; i < validTips.length; i++) {
-      if (validTips[i].t >= tipT - 8) {
-        if (validTips[i].perp < noseMinP) noseMinP = validTips[i].perp;
-        if (validTips[i].perp > noseMaxP) noseMaxP = validTips[i].perp;
+      const vt = validTips[i];
+      if (vt.t >= tipT - 8) {
+        if (vt.perp < noseMinP) noseMinP = vt.perp;
+        if (vt.perp > noseMaxP) noseMaxP = vt.perp;
         noseCount++;
+      }
+      if (vt.t >= tipT - 3) {
+        if (vt.perp < tipEndMinP) tipEndMinP = vt.perp;
+        if (vt.perp > tipEndMaxP) tipEndMaxP = vt.perp;
+        tipEndCount++;
       }
     }
     const frontNoseWidth = noseCount >= 3 ? noseMaxP - noseMinP + 1 : 0;
+    const tipEndWidth = tipEndCount >= 2 ? tipEndMaxP - tipEndMinP + 1 : frontNoseWidth;
+    const isAlreadyNeedleTip = tipEndCount >= 2 && tipEndWidth < 3.2;
 
     if (!frontIsBrightSilver) {
       // Stage 5A: Trace visible opaque black point trough over cream/red/green sisal
@@ -857,17 +884,15 @@ function analyzeSingleDartCluster(
       }
 
       // Stage 5B: Black point embedded in MATTE-BLACK sisal (0 pixel contrast!)
-      // Activate if Stage 5A did not already trace a full point, the front is NOT bright silver,
-      // and matte-black sisal lies immediately ahead along the refined barrel axis!
-      // Combine visible dart length AND 3D side-tripod perspectiveSkew so hidden black flights on the
-      // black surround never underestimate the exposed black steel point!
+      // Strictly requires a genuine blunt barrel nose (>= 4.0 px) that has NOT already tapered
+      // to a thin steel needle (< 3.2 px), and caps blind advance at 18mm to avoid crossing wires!
       const skewPointMm = options.perspectiveSkew ? Math.round(6 + options.perspectiveSkew * 145) : 0;
       const expectedPointMm = Math.min(
-        26,
+        18,
         Math.max(6, Math.round(preTraceLen * 0.22), skewPointMm)
       );
       const remainingPointMm = expectedPointMm - bestStep;
-      if (remainingPointMm >= 4 && (frontNoseWidth >= 3.0 || bestStep > 0)) {
+      if (remainingPointMm >= 4 && !isAlreadyNeedleTip && frontNoseWidth >= 4.0) {
         const darkSisalThresh = Math.max(22, meanLuma * 0.46);
         let darkAhead = 0;
         let checkedAhead = 0;
@@ -923,6 +948,8 @@ function analyzeSingleDartCluster(
     if (overallConfidence < 0.64 || dart.pixels.length < 85 || strongCorePx < 45) return null;
   }
 
+  const prox = computeWireProximity(tipX, tipY, ringScale);
+
   return {
     tip: { x: tipX, y: tipY },
     flight: { x: flightX, y: flightY },
@@ -933,6 +960,9 @@ function analyzeSingleDartCluster(
     shadowPixelsRejected,
     score,
     tipDisambiguation: dominantCue,
+    wireDistanceMm: prox.wireDistanceMm,
+    neighborCandidates: prox.neighborCandidates,
+    backend: 'heuristic',
   };
 }
 
@@ -949,8 +979,9 @@ export function locateDartsInFrame(
   const { confidence, gradInnovation } = analysis;
   const threshold = options.confidenceThreshold ?? 0.34;
   const limit = Math.max(1, Math.min(3, maxDarts));
+  const lumaScale = Math.max(0.45, Math.min(1.15, analysis.meanLuma / 105));
 
-  const binary = buildCleanBinaryMask(confidence, gradInnovation, threshold);
+  const binary = buildCleanBinaryMask(confidence, gradInnovation, threshold, lumaScale);
 
   // Guard 1: Board-wide lighting/camera-bump guard!
   // Up to 3 darts simultaneously change at most ~16% of the board (~28,000 px); 1 dart ~12,500 px.

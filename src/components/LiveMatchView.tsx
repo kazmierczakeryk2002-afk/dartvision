@@ -3,20 +3,29 @@ import {
   BarChart3,
   Camera,
   CheckCircle2,
+  Cpu,
   Crosshair,
+  Download,
   Eye,
+  Film,
   Flashlight,
   Grid3X3,
   Mic,
   MicOff,
+  Pause,
+  Play,
   RefreshCw,
   RotateCcw,
+  Save,
   Settings2,
   SkipForward,
   SlidersHorizontal,
+  StepForward,
   Target,
+  Trash2,
   Trophy,
   Undo2,
+  Upload,
   Volume2,
   VolumeX,
   X,
@@ -41,12 +50,31 @@ import {
   unlockAudioOnGesture,
 } from '../game/voiceCaller';
 import {
+  type CameraLockStatus,
   applyCameraTrackConstraint,
   attachStreamToVideo,
   createWakeLockController,
+  lockCameraSettings,
+  unlockCameraSettings,
   type CameraSession,
 } from '../utils/camera';
+import {
+  type TipAccuracy,
+  clearTrainingSamples,
+  exportSamplesAsZip,
+  getTrainingSampleCount,
+  rgbFloatToJpegBlob,
+  saveTrainingSample,
+  triggerBlobDownload,
+} from '../utils/datasetStore';
+import {
+  deleteUserOnnxModel,
+  fetchBundledOnnxModel,
+  loadUserOnnxModel,
+  saveUserOnnxModel,
+} from '../utils/modelStore';
 import { AcousticImpactAssist } from '../vision/acousticAssist';
+import { autoDetectDartboard } from '../vision/autoDetectBoard';
 import {
   BOARD_MM,
   type DartScoreResult,
@@ -54,13 +82,23 @@ import {
   WARP_SIZE,
   createManualScore,
   polarToCanonical,
+  scoreFromCanonicalPoint,
 } from '../vision/boardGeometry';
-import { DartVisionTracker, type TrackerTelemetry } from '../vision/dartTracker';
+import {
+  type BeforeAfterSnapshot,
+  DartVisionTracker,
+  type TrackerTelemetry,
+} from '../vision/dartTracker';
+import type { BackendPreference, BackendStatus } from '../vision/detectorBackend';
 import {
   type BoardCalibration,
+  type HomographyBundle,
+  type SourceRoiRect,
   buildHomographyBundle,
-  warpFrameToCanonicalRGB,
+  computeBoardSourceRoi,
+  offsetHomographyForRoi,
 } from '../vision/homography';
+import { VisionWorkerClient } from '../vision/visionWorkerClient';
 import {
   DEFAULT_DETECTION_CONFIG,
   type DetectionConfig,
@@ -235,6 +273,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<VisionTab>('live');
   const [editingSlot, setEditingSlot] = useState<number | null>(null);
+  const [pickTipSlot, setPickTipSlot] = useState<number | null>(null);
   const [showCvDrawer, setShowCvDrawer] = useState(false);
   const [showStatsModal, setShowStatsModal] = useState(false);
   const [voiceMode, setVoiceMode] = useState<VoiceMode>(
@@ -247,9 +286,61 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
   const [cvConfig, setCvConfig] = useState<DetectionConfig>({ ...DEFAULT_DETECTION_CONFIG });
   const [telemetry, setTelemetry] = useState<TrackerTelemetry>(DEFAULT_TELEMETRY);
   const [turnDetections, setTurnDetections] = useState<DartDetection[]>([]);
+  const [correctedSlots, setCorrectedSlots] = useState<Record<number, boolean>>({});
+  const [cameraLockStatus, setCameraLockStatus] = useState<CameraLockStatus | null>(null);
+  const [actualCamRes, setActualCamRes] = useState<string>('');
+  const [backendPref, setBackendPref] = useState<BackendPreference>('auto');
+  const [backendStatus, setBackendStatus] = useState<BackendStatus>({
+    preference: 'auto',
+    activeBackend: 'heuristic',
+    onnxReady: false,
+    provider: null,
+    modelName: null,
+    statusText: 'ONNX: brak pliku modelu — aktywna Heurystyka High-Res',
+  });
+  const [customModelSaved, setCustomModelSaved] = useState(false);
+  const onnxInputRef = useRef<HTMLInputElement | null>(null);
+  const [videoTestUrl, setVideoTestUrl] = useState<string | null>(null);
+  const [videoTestName, setVideoTestName] = useState<string>('');
+  const [videoPaused, setVideoPaused] = useState(true);
+  const [videoTime, setVideoTime] = useState(0);
+  const [videoDuration, setVideoDuration] = useState(0);
+  const [videoCalibration, setVideoCalibration] = useState<BoardCalibration | null>(null);
+  const [collectSamples, setCollectSamples] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('dartvision_collect_samples') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [sampleCount, setSampleCount] = useState(0);
+  const testVideoRef = useRef<HTMLVideoElement | null>(null);
+  const videoInputRef = useRef<HTMLInputElement | null>(null);
+  const videoWorkerRef = useRef<VisionWorkerClient | null>(null);
+  const turnSnapshotsRef = useRef<Record<number, BeforeAfterSnapshot>>({});
+  const collectSamplesRef = useRef(collectSamples);
   const [lastBanner, setLastBanner] = useState<string | null>(null);
 
-  // Simulator state (supports true 3D side-tripod angles & all 6 dart colors/shapes!)
+  useEffect(() => {
+    collectSamplesRef.current = collectSamples;
+    try {
+      localStorage.setItem('dartvision_collect_samples', collectSamples ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }, [collectSamples]);
+
+  useEffect(() => {
+    void getTrainingSampleCount().then((c) => setSampleCount(c));
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (videoTestUrl) URL.revokeObjectURL(videoTestUrl);
+    };
+  }, [videoTestUrl]);
+
+  // Simulator state (supports true 3D side-tripod angles & all 7 dart colors/shapes!)
   const [simEnv, setSimEnv] = useState<SimulationEnvironment>({ ...DEFAULT_SIM_ENV });
   const [simTripodId, setSimTripodId] = useState<string>(SIM_TRIPOD_PRESETS[0].id);
   const [simDartStyleId, setSimDartStyleId] = useState<string>(DART_STYLE_PRESETS[0].id);
@@ -271,14 +362,24 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
   const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const diagCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const grabCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const warpBufferRef = useRef<Float32Array>(new Float32Array(WARP_SIZE * WARP_SIZE * 3));
   const liveImgDataRef = useRef<ImageData | null>(null);
   const diagImgDataRef = useRef<ImageData | null>(null);
   const trackerRef = useRef<DartVisionTracker | null>(null);
+  const workerClientRef = useRef<VisionWorkerClient | null>(null);
+  const roiCacheRef = useRef<{
+    key: string;
+    fullBundle: HomographyBundle;
+    roi: SourceRoiRect;
+    roiCanonicalToSrc: HomographyBundle['canonicalToSrc'];
+    lowW: number;
+    lowH: number;
+    lowBundle: HomographyBundle;
+  } | null>(null);
   const acousticRef = useRef<AcousticImpactAssist | null>(null);
   const turnDetectionsRef = useRef<DartDetection[]>([]);
   const matchRef = useRef<MatchState>(match);
   const voiceModeRef = useRef<VoiceMode>(voiceMode);
+  const cameraSessionRef = useRef<CameraSession | null>(cameraSession);
 
   useEffect(() => {
     matchRef.current = match;
@@ -291,6 +392,13 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
   useEffect(() => {
     turnDetectionsRef.current = turnDetections;
   }, [turnDetections]);
+
+  useEffect(() => {
+    cameraSessionRef.current = cameraSession;
+    if (cameraSession) {
+      setActualCamRes(`${cameraSession.width}×${cameraSession.height}`);
+    }
+  }, [cameraSession]);
 
   const activePlayer = match.players[match.currentPlayerIndex];
   const currentVisitPts = match.turnBust
@@ -343,16 +451,19 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
 
       if (res.event === 'match_won') {
         trackerRef.current?.syncWithTurnState(res.nextState.currentTurnDarts.length, true, false);
+        workerClientRef.current?.syncTurnState(res.nextState.currentTurnDarts.length, true, false);
         playTone('win');
         speakPolish(`Koniec meczu! Wygrywa ${winnerName}!`, voiceModeRef.current !== 'off');
         setLastBanner(`Mecz wygrany przez ${winnerName}!`);
       } else if (res.event === 'leg_won') {
         trackerRef.current?.syncWithTurnState(res.nextState.currentTurnDarts.length, true, false);
+        workerClientRef.current?.syncTurnState(res.nextState.currentTurnDarts.length, true, false);
         playTone('win');
         speakPolish(`Checkout! Leg dla ${winnerName}!`, voiceModeRef.current !== 'off');
         setLastBanner(`Leg wygrany przez ${winnerName}!`);
       } else if (res.event === 'bust') {
         trackerRef.current?.syncWithTurnState(res.nextState.currentTurnDarts.length, true, false);
+        workerClientRef.current?.syncTurnState(res.nextState.currentTurnDarts.length, true, false);
         playTone('bust');
         speakPolish(
           `Fura! ${nextActive.name}, nadal zostało ${nextActive.remaining}.`,
@@ -362,6 +473,11 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
       } else {
         if (source === 'manual') {
           trackerRef.current?.syncWithTurnState(
+            res.nextState.currentTurnDarts.length,
+            dartsInTurn >= 3,
+            false
+          );
+          workerClientRef.current?.syncTurnState(
             res.nextState.currentTurnDarts.length,
             dartsInTurn >= 3,
             false
@@ -414,6 +530,22 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     [calibration?.ringScale]
   );
 
+  const paintCanonicalLiveRGBA = useCallback(
+    (rgba: Uint8ClampedArray, detections: DartDetection[]) => {
+      const canvas = liveCanvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      if (!liveImgDataRef.current) {
+        liveImgDataRef.current = ctx.createImageData(WARP_SIZE, WARP_SIZE);
+      }
+      liveImgDataRef.current.data.set(rgba);
+      ctx.putImageData(liveImgDataRef.current, 0, 0);
+      drawCanonicalBoardOverlay(ctx, calibration?.ringScale ?? 1.0, detections);
+    },
+    [calibration?.ringScale]
+  );
+
   const paintDiagnosticCanvas = useCallback(
     (diagRGBA: Uint8ClampedArray, detections: DartDetection[]) => {
       const canvas = diagCanvasRef.current;
@@ -433,6 +565,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
   const onMatchChangeRef = useRef(onMatchChange);
   const handleScoredHitRef = useRef(handleScoredHit);
   const paintDiagnosticRef = useRef(paintDiagnosticCanvas);
+  const paintCanonicalLiveRGBARef = useRef(paintCanonicalLiveRGBA);
 
   useEffect(() => {
     onMatchChangeRef.current = onMatchChange;
@@ -446,51 +579,125 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     paintDiagnosticRef.current = paintDiagnosticCanvas;
   }, [paintDiagnosticCanvas]);
 
-  // Initialize DartVisionTracker strictly once per mode mount
   useEffect(() => {
-    const tracker = new DartVisionTracker({
-      onDartDetected: (detection, diagRGBA) => {
-        const nextDets = [...turnDetectionsRef.current, detection];
-        turnDetectionsRef.current = nextDets;
-        setTurnDetections(nextDets);
-        paintDiagnosticRef.current(diagRGBA, nextDets);
-        handleScoredHitRef.current(detection.score, mode === 'camera' ? 'camera' : 'simulator', {
-          confidence: detection.confidence,
-          shadowPixelsRejected: detection.shadowPixelsRejected,
+    paintCanonicalLiveRGBARef.current = paintCanonicalLiveRGBA;
+  }, [paintCanonicalLiveRGBA]);
+
+  // Initialize Vision engine strictly once per mode mount (callbacks via refs)
+  useEffect(() => {
+    const handleDart = (detection: DartDetection, diagRGBA: Uint8ClampedArray) => {
+      const slotIdx = turnDetectionsRef.current.length;
+      const nextDets = [...turnDetectionsRef.current, detection];
+      turnDetectionsRef.current = nextDets;
+      setTurnDetections(nextDets);
+      paintDiagnosticRef.current(diagRGBA, nextDets);
+
+      // Buffer before/after snapshot for Active Learning sample capture
+      if (trackerRef.current) {
+        const snap = trackerRef.current.getLastBeforeAfter();
+        if (snap) {
+          turnSnapshotsRef.current[slotIdx] = {
+            beforeRGB: new Float32Array(snap.beforeRGB),
+            afterRGB: new Float32Array(snap.afterRGB),
+            parallaxDir: snap.parallaxDir,
+            perspectiveSkew: snap.perspectiveSkew,
+          };
+        }
+      } else if (workerClientRef.current) {
+        void workerClientRef.current.requestBeforeAfter().then((snap) => {
+          if (snap) turnSnapshotsRef.current[slotIdx] = snap;
         });
-      },
-      onPulloutDetected: () => {
-        playTone('pullout');
-        turnDetectionsRef.current = [];
-        setTurnDetections([]);
-        if (matchRef.current.settings.autoNextOnPullout && !matchRef.current.matchWinnerId) {
-          const prev = matchRef.current;
-          if (prev.currentTurnDarts.length > 0 || prev.turnBust || prev.legWinnerId) {
-            const next = prev.legWinnerId ? startNextLeg(prev) : advanceToNextPlayer(prev);
-            matchRef.current = next;
-            onMatchChangeRef.current(() => next);
-            const nextP = next.players[next.currentPlayerIndex];
-            if (nextP) {
-              announceNextPlayerTurn(nextP.name, nextP.remaining, voiceModeRef.current);
-              setLastBanner(`Wyjęto lotki — teraz rzuca ${nextP.name} (${nextP.remaining})`);
-            } else {
-              setLastBanner('Wyjęto lotki — zmiana gracza!');
-            }
+      }
+
+      handleScoredHitRef.current(detection.score, mode === 'camera' ? 'camera' : 'simulator', {
+        confidence: detection.confidence,
+        shadowPixelsRejected: detection.shadowPixelsRejected,
+      });
+    };
+
+    const handlePullout = () => {
+      playTone('pullout');
+      turnDetectionsRef.current = [];
+      turnSnapshotsRef.current = {};
+      setTurnDetections([]);
+      setCorrectedSlots({});
+      setPickTipSlot(null);
+      if (matchRef.current.settings.autoNextOnPullout && !matchRef.current.matchWinnerId) {
+        const prev = matchRef.current;
+        if (prev.currentTurnDarts.length > 0 || prev.turnBust || prev.legWinnerId) {
+          const next = prev.legWinnerId ? startNextLeg(prev) : advanceToNextPlayer(prev);
+          matchRef.current = next;
+          onMatchChangeRef.current(() => next);
+          const nextP = next.players[next.currentPlayerIndex];
+          if (nextP) {
+            announceNextPlayerTurn(nextP.name, nextP.remaining, voiceModeRef.current);
+            setLastBanner(`Wyjęto lotki — teraz rzuca ${nextP.name} (${nextP.remaining})`);
           } else {
-            setLastBanner('Tarcza czysta — gotowy na rzut.');
+            setLastBanner('Wyjęto lotki — zmiana gracza!');
           }
         } else {
-          setLastBanner('Wykryto wyjęcie lotek — tarcza czysta.');
+          setLastBanner('Tarcza czysta — gotowy na rzut.');
         }
-      },
-      onReferenceCaptured: (metrics, tunedConfig) => {
-        setCvConfig(tunedConfig);
-        playTone('calibrate');
-        setLastBanner(`Skalibrowano warunki: ${metrics.recommendedProfile} (σ=${metrics.noiseSigma.toFixed(1)})`);
-      },
-      onTelemetry: (tel) => {
-        setTelemetry(tel);
-      },
+      } else {
+        setLastBanner('Wykryto wyjęcie lotek — tarcza czysta.');
+      }
+    };
+
+    const handleRefCaptured = (metrics: TrackerTelemetry['lighting'], tunedConfig: DetectionConfig) => {
+      setCvConfig(tunedConfig);
+      playTone('calibrate');
+      setLastBanner(`Skalibrowano warunki: ${metrics.recommendedProfile} (σ=${metrics.noiseSigma.toFixed(1)})`);
+      if (mode === 'camera' && cameraSessionRef.current?.track) {
+        void lockCameraSettings(cameraSessionRef.current.track).then((status) => {
+          setCameraLockStatus(status);
+        });
+      }
+    };
+
+    if (mode === 'camera') {
+      const client = new VisionWorkerClient({
+        onDartDetected: handleDart,
+        onPulloutDetected: handlePullout,
+        onReferenceCaptured: handleRefCaptured,
+        onTelemetry: (tel) => setTelemetry(tel),
+        onPreviewFrame: (previewRGBA) => {
+          paintCanonicalLiveRGBARef.current(previewRGBA, turnDetectionsRef.current);
+        },
+        onDiagnosticRGBA: (diagRGBA) => {
+          paintDiagnosticRef.current(diagRGBA, turnDetectionsRef.current);
+        },
+        onBackendStatus: (st) => {
+          setBackendStatus(st);
+        },
+      });
+      client.configure({ autoPullout: matchRef.current.settings.autoNextOnPullout });
+      workerClientRef.current = client;
+
+      // Auto-load user-uploaded ONNX model from IndexedDB, or optional bundled ./models/deepdarts.onnx
+      void (async () => {
+        const stored = await loadUserOnnxModel();
+        if (stored && workerClientRef.current === client) {
+          setCustomModelSaved(true);
+          client.loadOnnxModel(stored.name, stored.buffer);
+          return;
+        }
+        const bundled = await fetchBundledOnnxModel('./models/deepdarts.onnx');
+        if (bundled && workerClientRef.current === client) {
+          client.loadOnnxModel(bundled.name, bundled.buffer);
+        }
+      })();
+
+      return () => {
+        client.dispose();
+        workerClientRef.current = null;
+      };
+    }
+
+    const tracker = new DartVisionTracker({
+      onDartDetected: handleDart,
+      onPulloutDetected: handlePullout,
+      onReferenceCaptured: handleRefCaptured,
+      onTelemetry: (tel) => setTelemetry(tel),
     });
 
     tracker.setAutoPullout(matchRef.current.settings.autoNextOnPullout);
@@ -502,75 +709,121 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
 
   useEffect(() => {
     trackerRef.current?.updateConfig(cvConfig);
+    workerClientRef.current?.configure({ config: cvConfig });
+    videoWorkerRef.current?.configure({ config: cvConfig });
   }, [cvConfig]);
 
   useEffect(() => {
-    if (activeTab === 'diagnostic' && trackerRef.current) {
-      paintDiagnosticCanvas(trackerRef.current.getLastDiagnosticRGBA(), turnDetections);
+    if (activeTab === 'diagnostic') {
+      if (videoWorkerRef.current) {
+        videoWorkerRef.current.requestDiagnostic();
+      } else if (trackerRef.current) {
+        paintDiagnosticCanvas(trackerRef.current.getLastDiagnosticRGBA(), turnDetections);
+      } else {
+        workerClientRef.current?.requestDiagnostic();
+      }
     } else if (activeTab === 'live' && mode === 'simulator' && simCurrentRGBRef.current) {
       paintCanonicalLive(simCurrentRGBRef.current, turnDetections);
     }
   }, [activeTab, mode, paintCanonicalLive, paintDiagnosticCanvas, turnDetections]);
 
-  // MODE A: Real Tripod Camera Loop using shared gesture-acquired CameraSession + Wake Lock
+  // MODE A: Dual-Resolution 1080p ROI Camera Loop -> Web Worker (drop-oldest) + Wake Lock
   useEffect(() => {
-    if (mode !== 'camera' || !cameraSession) return;
+    if (mode !== 'camera' || !cameraSession || videoTestUrl) return;
     const wakeLock = createWakeLockController();
     wakeLock.acquire();
 
     let cancelled = false;
     let loopTimer: number | null = null;
+    let frameCounter = 0;
+
+    const getRoiCache = (srcW: number, srcH: number, cal: BoardCalibration) => {
+      const key = `${srcW}x${srcH}:${cal.timestamp}:${cal.ringScale}:${cal.pointsNorm.map((p) => `${p.x.toFixed(4)},${p.y.toFixed(4)}`).join('|')}`;
+      if (roiCacheRef.current && roiCacheRef.current.key === key) {
+        return roiCacheRef.current;
+      }
+      const fullBundle = buildHomographyBundle(cal.pointsNorm, srcW, srcH);
+      if (!fullBundle) return null;
+      const roi = computeBoardSourceRoi(fullBundle.canonicalToSrc, srcW, srcH, 16);
+      const roiCanonicalToSrc = offsetHomographyForRoi(fullBundle.canonicalToSrc, roi.x, roi.y);
+      const lowW = 384;
+      const lowH = Math.max(180, Math.round((srcH / Math.max(1, srcW)) * lowW));
+      const lowBundle = buildHomographyBundle(cal.pointsNorm, lowW, lowH);
+      if (!lowBundle) return null;
+      const entry = { key, fullBundle, roi, roiCanonicalToSrc, lowW, lowH, lowBundle };
+      roiCacheRef.current = entry;
+      workerClientRef.current?.configure({
+        ringScale: cal.ringScale,
+        parallaxDir: fullBundle.parallaxDir,
+        perspectiveSkew: fullBundle.perspectiveSkew,
+      });
+      return entry;
+    };
 
     const start = async () => {
       if (videoRef.current) {
         await attachStreamToVideo(videoRef.current, cameraSession.stream);
       }
       if (cancelled) return;
-      trackerRef.current?.startReferenceCapture(10);
+      workerClientRef.current?.startReferenceCapture(10);
 
-      const grabW = 640;
       const processFrame = () => {
         if (cancelled) return;
         const t0 = performance.now();
         const video = videoRef.current;
-        const tracker = trackerRef.current;
-        if (video && video.readyState >= 2 && tracker && calibration) {
-          const grabH = Math.max(
-            240,
-            Math.round((video.videoHeight / Math.max(1, video.videoWidth)) * grabW)
-          );
-          if (!grabCanvasRef.current) grabCanvasRef.current = document.createElement('canvas');
-          const gCanvas = grabCanvasRef.current;
-          if (gCanvas.width !== grabW || gCanvas.height !== grabH) {
-            gCanvas.width = grabW;
-            gCanvas.height = grabH;
-          }
-          const gCtx = gCanvas.getContext('2d', { willReadFrequently: true });
-          if (gCtx) {
-            gCtx.drawImage(video, 0, 0, grabW, grabH);
-            const imgData = gCtx.getImageData(0, 0, grabW, grabH);
-            const bundle = buildHomographyBundle(calibration.pointsNorm, grabW, grabH);
-            if (bundle) {
-              tracker.setGeometryContext(
-                calibration.ringScale,
-                bundle.parallaxDir,
-                bundle.perspectiveSkew
-              );
-              const warped = warpFrameToCanonicalRGB(
-                imgData.data,
-                grabW,
-                grabH,
-                bundle.canonicalToSrc,
-                warpBufferRef.current
-              );
-              tracker.processCanonicalFrame(warped, t0);
-              paintCanonicalLive(warped, turnDetectionsRef.current);
+        const client = workerClientRef.current;
+        if (video && video.readyState >= 2 && video.videoWidth > 0 && client && calibration) {
+          const vW = video.videoWidth;
+          const vH = video.videoHeight;
+          const cache = getRoiCache(vW, vH, calibration);
+          if (cache) {
+            setActualCamRes((prev) => (prev === `${vW}×${vH}` ? prev : `${vW}×${vH}`));
+            const useHighRes = client.wantsHighRes();
+            if (!grabCanvasRef.current) grabCanvasRef.current = document.createElement('canvas');
+            const gCanvas = grabCanvasRef.current;
+            const targetW = useHighRes ? cache.roi.width : cache.lowW;
+            const targetH = useHighRes ? cache.roi.height : cache.lowH;
+            if (gCanvas.width !== targetW || gCanvas.height !== targetH) {
+              gCanvas.width = targetW;
+              gCanvas.height = targetH;
+            }
+            const gCtx = gCanvas.getContext('2d', { willReadFrequently: true });
+            if (gCtx) {
+              if (useHighRes) {
+                gCtx.drawImage(
+                  video,
+                  cache.roi.x,
+                  cache.roi.y,
+                  cache.roi.width,
+                  cache.roi.height,
+                  0,
+                  0,
+                  cache.roi.width,
+                  cache.roi.height
+                );
+              } else {
+                gCtx.drawImage(video, 0, 0, cache.lowW, cache.lowH);
+              }
+              const imgData = gCtx.getImageData(0, 0, targetW, targetH);
+              const wantPreview = frameCounter % 2 === 0 || useHighRes;
+              frameCounter++;
+              client.submitFrame({
+                rgbaBuffer: imgData.data.buffer,
+                srcW: targetW,
+                srcH: targetH,
+                roiCanonicalToSrc: useHighRes
+                  ? cache.roiCanonicalToSrc
+                  : cache.lowBundle.canonicalToSrc,
+                nowMs: t0,
+                isHighRes: useHighRes,
+                wantPreview,
+              });
             }
           }
         }
-        // Adaptive ~30fps pacing (33ms target) so fast throwing tempos settle in ~0.3s
+        // Adaptive ~30fps capture pacing (worker uses drop-oldest policy)
         const elapsed = performance.now() - t0;
-        loopTimer = window.setTimeout(processFrame, Math.max(14, 33 - elapsed));
+        loopTimer = window.setTimeout(processFrame, Math.max(16, 33 - elapsed));
       };
 
       loopTimer = window.setTimeout(processFrame, 80);
@@ -583,7 +836,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
       if (loopTimer !== null) clearTimeout(loopTimer);
       wakeLock.release();
     };
-  }, [mode, cameraSession, calibration, paintCanonicalLive]);
+  }, [mode, cameraSession, calibration, videoTestUrl]);
 
   // MODE B: Physically Realistic 3D Side-Tripod CV Simulator Initialization
   const rebuildSimulatorBoard = useCallback(
@@ -691,7 +944,22 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     paintDiagnosticCanvas(trackerRef.current.getLastDiagnosticRGBA(), []);
   };
 
+  const handleExactTipCanvasPick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (pickTipSlot === null) return false;
+    const canvas = e.currentTarget;
+    const rect = canvas.getBoundingClientRect();
+    const x = Math.max(0, Math.min(WARP_SIZE - 1, ((e.clientX - rect.left) / rect.width) * WARP_SIZE));
+    const y = Math.max(0, Math.min(WARP_SIZE - 1, ((e.clientY - rect.top) / rect.height) * WARP_SIZE));
+    const slotIdx = pickTipSlot;
+    const exactScore = scoreFromCanonicalPoint(x, y, calibration?.ringScale ?? 1.0);
+    setPickTipSlot(null);
+    setEditingSlot(null);
+    applyCorrectionToSlot(slotIdx, exactScore, 'exact_verified', true);
+    return true;
+  };
+
   const handleLiveCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (handleExactTipCanvasPick(e)) return;
     if (mode !== 'simulator') return;
     const canvas = e.currentTarget;
     const rect = canvas.getBoundingClientRect();
@@ -700,15 +968,26 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     handleSimulatorThrowAt(x, y);
   };
 
+  const handleDiagCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    handleExactTipCanvasPick(e);
+  };
+
   // One-Tap "Kalibruj warunki (Światło / Cień)" button
   const handleCalibrateConditions = () => {
     unlockAudioOnGesture();
     turnDetectionsRef.current = [];
     setTurnDetections([]);
+    setCorrectedSlots({});
+    setPickTipSlot(null);
     if (mode === 'simulator') {
       rebuildSimulatorBoard(simEnv, simTripod);
     } else {
-      trackerRef.current?.startReferenceCapture(12);
+      if (cameraSessionRef.current?.track) {
+        void unlockCameraSettings(cameraSessionRef.current.track).then(() => {
+          setCameraLockStatus(null);
+        });
+      }
+      workerClientRef.current?.startReferenceCapture(12);
       setLastBanner('Kalibrowanie pod bieżące światło i cienie (nie rzucaj przez 1 s)...');
     }
   };
@@ -719,16 +998,19 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
       acousticRef.current = null;
       setAcousticOn(false);
       trackerRef.current?.setAcousticArmed(false);
+      workerClientRef.current?.configure({ acousticArmed: false });
       return;
     }
     const assist = new AcousticImpactAssist(() => {
       trackerRef.current?.notifyAcousticImpact();
+      workerClientRef.current?.notifyAcousticImpact();
     });
     const ok = await assist.start();
     if (ok) {
       acousticRef.current = assist;
       setAcousticOn(true);
       trackerRef.current?.setAcousticArmed(true);
+      workerClientRef.current?.configure({ acousticArmed: true });
       setLastBanner('Asysta mikrofonu aktywna — nasłuch uderzenia lotki w sizal.');
     } else {
       setLastBanner('Brak dostępu do mikrofonu — detekcja wizyjna działa niezależnie.');
@@ -768,8 +1050,10 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
   const handleNextPlayer = () => {
     unlockAudioOnGesture();
     setEditingSlot(null);
+    setPickTipSlot(null);
     turnDetectionsRef.current = [];
     setTurnDetections([]);
+    setCorrectedSlots({});
     if (mode === 'simulator' && simBaseBoardRef.current) {
       simDartsRef.current = [];
       simCurrentRGBRef.current = new Float32Array(simBaseBoardRef.current);
@@ -777,6 +1061,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
       paintCanonicalLive(simCurrentRGBRef.current, []);
     } else {
       trackerRef.current?.resetForNextTurn(false);
+      workerClientRef.current?.resetTurn(false);
     }
     const prev = matchRef.current;
     const next = prev.legWinnerId ? startNextLeg(prev) : advanceToNextPlayer(prev);
@@ -791,6 +1076,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
 
   const handleUndo = () => {
     setEditingSlot(null);
+    setPickTipSlot(null);
     const next = undoLastAction(matchRef.current);
     matchRef.current = next;
     onMatchChange(() => next);
@@ -799,7 +1085,20 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
       turnDetectionsRef.current = trimmed;
       setTurnDetections(trimmed);
     }
+    setCorrectedSlots((prev) => {
+      const cleaned: Record<number, boolean> = {};
+      for (const k of Object.keys(prev)) {
+        const idx = Number(k);
+        if (idx < next.currentTurnDarts.length) cleaned[idx] = prev[idx];
+      }
+      return cleaned;
+    });
     trackerRef.current?.syncWithTurnState(
+      next.currentTurnDarts.length,
+      next.turnBust || Boolean(next.legWinnerId),
+      mode === 'camera'
+    );
+    workerClientRef.current?.syncTurnState(
       next.currentTurnDarts.length,
       next.turnBust || Boolean(next.legWinnerId),
       mode === 'camera'
@@ -807,13 +1106,466 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
     setLastBanner('Cofnięto ostatni rzut — gotowy do dalszej gry.');
   };
 
+  const formatVideoTime = (sec: number): string => {
+    const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
+    const mins = Math.floor(safe / 60);
+    const rem = safe - mins * 60;
+    return `${String(mins).padStart(2, '0')}:${rem.toFixed(1).padStart(4, '0')}`;
+  };
+
+  const pushSingleVideoFrame = useCallback(
+    (
+      video: HTMLVideoElement,
+      cal: BoardCalibration,
+      client: VisionWorkerClient,
+      forceHighRes = false
+    ) => {
+      if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) return;
+      const vW = video.videoWidth;
+      const vH = video.videoHeight;
+      const fullBundle = buildHomographyBundle(cal.pointsNorm, vW, vH);
+      if (!fullBundle) return;
+      const roi = computeBoardSourceRoi(fullBundle.canonicalToSrc, vW, vH, 16);
+      const roiCanonicalToSrc = offsetHomographyForRoi(fullBundle.canonicalToSrc, roi.x, roi.y);
+      const lowW = 384;
+      const lowH = Math.max(180, Math.round((vH / Math.max(1, vW)) * lowW));
+      const lowBundle = buildHomographyBundle(cal.pointsNorm, lowW, lowH);
+      if (!lowBundle) return;
+
+      client.configure({
+        ringScale: cal.ringScale,
+        parallaxDir: fullBundle.parallaxDir,
+        perspectiveSkew: fullBundle.perspectiveSkew,
+      });
+
+      const useHighRes = forceHighRes || client.wantsHighRes();
+      if (!grabCanvasRef.current) grabCanvasRef.current = document.createElement('canvas');
+      const gCanvas = grabCanvasRef.current;
+      const targetW = useHighRes ? roi.width : lowW;
+      const targetH = useHighRes ? roi.height : lowH;
+      if (gCanvas.width !== targetW || gCanvas.height !== targetH) {
+        gCanvas.width = targetW;
+        gCanvas.height = targetH;
+      }
+      const gCtx = gCanvas.getContext('2d', { willReadFrequently: true });
+      if (!gCtx) return;
+
+      if (useHighRes) {
+        gCtx.drawImage(video, roi.x, roi.y, roi.width, roi.height, 0, 0, roi.width, roi.height);
+      } else {
+        gCtx.drawImage(video, 0, 0, lowW, lowH);
+      }
+      const imgData = gCtx.getImageData(0, 0, targetW, targetH);
+      client.submitFrame({
+        rgbaBuffer: imgData.data.buffer,
+        srcW: targetW,
+        srcH: targetH,
+        roiCanonicalToSrc: useHighRes ? roiCanonicalToSrc : lowBundle.canonicalToSrc,
+        nowMs: performance.now(),
+        isHighRes: useHighRes,
+        wantPreview: true,
+      });
+    },
+    []
+  );
+
+  const runVideoAutoDetect = useCallback((video: HTMLVideoElement): BoardCalibration | null => {
+    if (video.readyState < 2 || video.videoWidth <= 0) return null;
+    const w = 640;
+    const h = Math.max(240, Math.round((video.videoHeight / Math.max(1, video.videoWidth)) * w));
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(video, 0, 0, w, h);
+    const img = ctx.getImageData(0, 0, w, h);
+    const res = autoDetectDartboard(img.data, w, h);
+    return {
+      pointsNorm: res.pointsNorm,
+      ringScale: 1.0,
+      timestamp: Date.now(),
+    };
+  }, []);
+
+  // Dedicated VisionWorkerClient for local video test mode (reuses exact same Dual-Res pipeline)
+  useEffect(() => {
+    if (!videoTestUrl) {
+      if (videoWorkerRef.current) {
+        videoWorkerRef.current.dispose();
+        videoWorkerRef.current = null;
+      }
+      return;
+    }
+
+    const client = new VisionWorkerClient({
+      onDartDetected: (detection, diagRGBA) => {
+        const slotIdx = turnDetectionsRef.current.length;
+        const nextDets = [...turnDetectionsRef.current, detection];
+        turnDetectionsRef.current = nextDets;
+        setTurnDetections(nextDets);
+        paintDiagnosticRef.current(diagRGBA, nextDets);
+        void client.requestBeforeAfter().then((snap) => {
+          if (snap) turnSnapshotsRef.current[slotIdx] = snap;
+        });
+        setLastBanner(
+          `[Wideo] Wykryto ${detection.score.label} (${Math.round(detection.confidence * 100)}% · drut ${detection.wireDistanceMm.toFixed(1)} mm)`
+        );
+      },
+      onPulloutDetected: () => {
+        turnDetectionsRef.current = [];
+        turnSnapshotsRef.current = {};
+        setTurnDetections([]);
+        setCorrectedSlots({});
+        setLastBanner('[Wideo] Wykryto wyjęcie lotek — tarcza czysta.');
+      },
+      onReferenceCaptured: (metrics, tunedConfig) => {
+        setCvConfig(tunedConfig);
+        setLastBanner(`[Wideo] Referencja ustawiona: ${metrics.recommendedProfile}`);
+      },
+      onTelemetry: (tel) => setTelemetry(tel),
+      onPreviewFrame: (previewRGBA) => {
+        paintCanonicalLiveRGBARef.current(previewRGBA, turnDetectionsRef.current);
+      },
+      onDiagnosticRGBA: (diagRGBA) => {
+        paintDiagnosticRef.current(diagRGBA, turnDetectionsRef.current);
+      },
+      onBackendStatus: (st) => setBackendStatus(st),
+    });
+    client.configure({ autoPullout: true, config: cvConfig });
+    client.setBackendPreference(backendPref);
+    videoWorkerRef.current = client;
+
+    void (async () => {
+      const stored = await loadUserOnnxModel();
+      if (stored && videoWorkerRef.current === client) {
+        client.loadOnnxModel(stored.name, stored.buffer);
+        return;
+      }
+      const bundled = await fetchBundledOnnxModel('./models/deepdarts.onnx');
+      if (bundled && videoWorkerRef.current === client) {
+        client.loadOnnxModel(bundled.name, bundled.buffer);
+      }
+    })();
+
+    return () => {
+      client.dispose();
+      videoWorkerRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [videoTestUrl]);
+
+  // Playback frame feeder for local video test mode
+  useEffect(() => {
+    if (!videoTestUrl || videoPaused) return;
+    let cancelled = false;
+    let timer: number | null = null;
+
+    const tick = () => {
+      if (cancelled) return;
+      const video = testVideoRef.current;
+      const client = videoWorkerRef.current;
+      const cal = videoCalibration ?? calibration;
+      if (video && client && cal && !video.paused && !video.ended) {
+        setVideoTime(video.currentTime);
+        pushSingleVideoFrame(video, cal, client, false);
+      }
+      if (video?.ended) {
+        setVideoPaused(true);
+        return;
+      }
+      timer = window.setTimeout(tick, 33);
+    };
+
+    timer = window.setTimeout(tick, 33);
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [videoTestUrl, videoPaused, videoCalibration, calibration, pushSingleVideoFrame]);
+
+  const handleLoadVideoFile = (file: File) => {
+    if (videoTestUrl) URL.revokeObjectURL(videoTestUrl);
+    const url = URL.createObjectURL(file);
+    turnDetectionsRef.current = [];
+    turnSnapshotsRef.current = {};
+    setTurnDetections([]);
+    setCorrectedSlots({});
+    setVideoTestName(file.name);
+    setVideoTestUrl(url);
+    setVideoPaused(true);
+    setVideoTime(0);
+    setVideoDuration(0);
+    setVideoCalibration(calibration);
+    setActiveTab('diagnostic');
+    setLastBanner(`Załadowano nagranie testowe: ${file.name}`);
+  };
+
+  const handleVideoLoadedData = () => {
+    const video = testVideoRef.current;
+    const client = videoWorkerRef.current;
+    if (!video || !client) return;
+    setVideoDuration(Number.isFinite(video.duration) ? video.duration : 0);
+    let activeCal = videoCalibration ?? calibration;
+    if (!activeCal) {
+      activeCal = runVideoAutoDetect(video);
+      if (activeCal) setVideoCalibration(activeCal);
+    }
+    if (activeCal) {
+      client.startReferenceCapture(5);
+      for (let i = 0; i < 5; i++) {
+        pushSingleVideoFrame(video, activeCal, client, true);
+      }
+    }
+  };
+
+  const waitForVideoSeek = (video: HTMLVideoElement): Promise<void> =>
+    new Promise((resolve) => {
+      const done = () => {
+        video.removeEventListener('seeked', done);
+        window.clearTimeout(timer);
+        resolve();
+      };
+      const timer = window.setTimeout(done, 250);
+      video.addEventListener('seeked', done, { once: true });
+    });
+
+  const handleVideoTogglePlay = async () => {
+    const video = testVideoRef.current;
+    if (!video) return;
+    if (video.paused || video.ended) {
+      if (video.ended) video.currentTime = 0;
+      await video.play().catch(() => undefined);
+      setVideoPaused(false);
+    } else {
+      video.pause();
+      setVideoPaused(true);
+    }
+  };
+
+  const handleVideoStepFrame = async () => {
+    const video = testVideoRef.current;
+    const client = videoWorkerRef.current;
+    const cal = videoCalibration ?? calibration;
+    if (!video || !client || !cal) return;
+    video.pause();
+    setVideoPaused(true);
+    const nextT = Math.min(video.duration || Infinity, video.currentTime + 1 / 30);
+    video.currentTime = nextT;
+    await waitForVideoSeek(video);
+    setVideoTime(video.currentTime);
+    pushSingleVideoFrame(video, cal, client, true);
+  };
+
+  const handleVideoSeek = async (t: number) => {
+    const video = testVideoRef.current;
+    const client = videoWorkerRef.current;
+    const cal = videoCalibration ?? calibration;
+    if (!video) return;
+    video.currentTime = t;
+    setVideoTime(t);
+    await waitForVideoSeek(video);
+    if (client && cal) {
+      pushSingleVideoFrame(video, cal, client, true);
+    }
+  };
+
+  const handleVideoAutoCalibrate = () => {
+    const video = testVideoRef.current;
+    const client = videoWorkerRef.current;
+    if (!video) return;
+    const nextCal = runVideoAutoDetect(video);
+    if (!nextCal) {
+      setLastBanner('[Wideo] Nie udało się odczytać klatki do auto-kalibracji.');
+      return;
+    }
+    setVideoCalibration(nextCal);
+    if (client) {
+      pushSingleVideoFrame(video, nextCal, client, true);
+    }
+    setLastBanner('[Wideo] Przeliczono auto-kalibrację tarczy z bieżącej klatki.');
+  };
+
+  const handleVideoSetEmptyRef = () => {
+    const video = testVideoRef.current;
+    const client = videoWorkerRef.current;
+    const cal = videoCalibration ?? calibration;
+    if (!video || !client || !cal) return;
+    turnDetectionsRef.current = [];
+    turnSnapshotsRef.current = {};
+    setTurnDetections([]);
+    setCorrectedSlots({});
+    client.startReferenceCapture(5);
+    for (let i = 0; i < 5; i++) {
+      pushSingleVideoFrame(video, cal, client, true);
+    }
+  };
+
+  const handleExitVideoTest = () => {
+    if (testVideoRef.current) testVideoRef.current.pause();
+    if (videoTestUrl) URL.revokeObjectURL(videoTestUrl);
+    setVideoTestUrl(null);
+    setVideoTestName('');
+    setVideoPaused(true);
+    setVideoTime(0);
+    setVideoDuration(0);
+    setVideoCalibration(null);
+    turnDetectionsRef.current = [];
+    turnSnapshotsRef.current = {};
+    setTurnDetections([]);
+    setCorrectedSlots({});
+    setPickTipSlot(null);
+    setLastBanner('Zakończono test na nagraniu wideo.');
+  };
+
+  const saveSampleFromSlot = async (
+    slotIdx: number,
+    correctedScore: DartScoreResult,
+    tipAccuracy: TipAccuracy = 'predicted_accepted',
+    silent = false
+  ): Promise<boolean> => {
+    let snap: BeforeAfterSnapshot | null = turnSnapshotsRef.current[slotIdx] ?? null;
+    if (!snap) {
+      if (videoWorkerRef.current) {
+        snap = await videoWorkerRef.current.requestBeforeAfter();
+      } else if (workerClientRef.current) {
+        snap = await workerClientRef.current.requestBeforeAfter();
+      } else if (trackerRef.current) {
+        snap = trackerRef.current.getLastBeforeAfter();
+      }
+    }
+    if (!snap) {
+      if (!silent) {
+        setLastBanner('Brak pary klatek before/after do zapisu — wykryj najpierw rzut.');
+      }
+      return false;
+    }
+
+    const det = turnDetectionsRef.current[slotIdx];
+    const currentTip = { x: correctedScore.boardX, y: correctedScore.boardY };
+
+    // Collect EVERY dart physically visible on after.jpg (previous darts in this turn + current dart)
+    const allTipsOnBoard: { x: number; y: number }[] = [];
+    for (let i = 0; i <= slotIdx; i++) {
+      if (i === slotIdx) {
+        allTipsOnBoard.push(currentTip);
+        continue;
+      }
+      const prevDet = turnDetectionsRef.current[i];
+      const prevDart = matchRef.current.currentTurnDarts[i];
+      if (prevDart) {
+        allTipsOnBoard.push({ x: prevDart.score.boardX, y: prevDart.score.boardY });
+      } else if (prevDet) {
+        allTipsOnBoard.push({ x: prevDet.tip.x, y: prevDet.tip.y });
+      }
+    }
+
+    const [beforeJpeg, afterJpeg] = await Promise.all([
+      rgbFloatToJpegBlob(snap.beforeRGB, WARP_SIZE, 0.92),
+      rgbFloatToJpegBlob(snap.afterRGB, WARP_SIZE, 0.92),
+    ]);
+
+    const ok = await saveTrainingSample({
+      id: `s_${Date.now()}_${slotIdx}`,
+      timestamp: Date.now(),
+      predictedTip: det?.tip ?? currentTip,
+      predictedLabel: det?.score.label ?? correctedScore.label,
+      correctedTip: currentTip,
+      correctedLabel: correctedScore.label,
+      correctedScore,
+      allTipsOnBoard,
+      tipAccuracy,
+      wireDistanceMm: det?.wireDistanceMm ?? 0,
+      confidence: det?.confidence ?? 0,
+      parallaxDir: snap.parallaxDir,
+      perspectiveSkew: snap.perspectiveSkew,
+      backend: det?.backend ?? backendStatus.activeBackend,
+      beforeJpeg,
+      afterJpeg,
+    });
+
+    if (ok) {
+      const count = await getTrainingSampleCount();
+      setSampleCount(count);
+      const accLabel =
+        tipAccuracy === 'exact_verified'
+          ? 'dokładny grot'
+          : tipAccuracy === 'predicted_accepted'
+          ? 'poprawny rzut'
+          : 'klawiatura';
+      setLastBanner(
+        silent
+          ? `Poprawiono #${slotIdx + 1} na ${correctedScore.label} · zapisano próbkę (${accLabel}, #${count})`
+          : `Zapisano próbkę (${correctedScore.label} · ${accLabel}, ${allTipsOnBoard.length} lot. na tarczy) · łącznie: ${count}`
+      );
+    }
+    return ok;
+  };
+
+  const handleSaveCurrentSample = () => {
+    const idx = Math.max(0, turnDetectionsRef.current.length - 1);
+    const det = turnDetectionsRef.current[idx];
+    const dart = matchRef.current.currentTurnDarts[idx];
+    const score = dart?.score ?? det?.score;
+    if (!score) {
+      setLastBanner('Brak wykrytej lotki do zapisania próbki.');
+      return;
+    }
+    const accuracy: TipAccuracy = correctedSlots[idx] ? 'exact_verified' : 'predicted_accepted';
+    void saveSampleFromSlot(idx, score, accuracy, false);
+  };
+
+  const handleStartPickExactTip = () => {
+    const idx = editingSlot ?? Math.max(0, turnDetectionsRef.current.length - 1);
+    const hasSlot =
+      idx >= 0 &&
+      (Boolean(matchRef.current.currentTurnDarts[idx]) || Boolean(turnDetectionsRef.current[idx]));
+    if (!hasSlot) {
+      setLastBanner('Brak lotki do poprawy — najpierw rzuć lub wykryj lotkę.');
+      return;
+    }
+    setEditingSlot(idx);
+    setPickTipSlot(idx);
+    setActiveTab('diagnostic');
+    setLastBanner(`Stuknij dokładny grot lotki #${idx + 1} na podglądzie 440×440.`);
+  };
+
+  const handleExportSamplesZip = async () => {
+    const res = await exportSamplesAsZip();
+    if (res.count === 0) {
+      setLastBanner('Brak zapisanych próbek treningowych do eksportu.');
+      return;
+    }
+    triggerBlobDownload(res.blob, res.filename);
+    setLastBanner(`Wyeksportowano ${res.count} próbek do ${res.filename}`);
+  };
+
+  const handleClearSamples = async () => {
+    await clearTrainingSamples();
+    setSampleCount(0);
+    setLastBanner('Wyczyszczono zapisane próbki treningowe.');
+  };
+
+  const applyCorrectionToSlot = (
+    slotIdx: number,
+    score: DartScoreResult,
+    tipAccuracy: TipAccuracy = 'keypad_approx',
+    forceSaveSample = false
+  ) => {
+    const next = replaceCurrentTurnDart(matchRef.current, slotIdx, score);
+    matchRef.current = next;
+    onMatchChange(() => next);
+    setCorrectedSlots((prev) => ({ ...prev, [slotIdx]: true }));
+    setLastBanner(`Poprawiono lotkę #${slotIdx + 1} na ${score.label}`);
+    if (forceSaveSample || collectSamplesRef.current) {
+      void saveSampleFromSlot(slotIdx, score, tipAccuracy, !forceSaveSample);
+    }
+  };
+
   const handlePickManualScore = (score: DartScoreResult) => {
     unlockAudioOnGesture();
     if (editingSlot !== null) {
-      const next = replaceCurrentTurnDart(matchRef.current, editingSlot, score);
-      matchRef.current = next;
-      onMatchChange(() => next);
-      setLastBanner(`Poprawiono lotkę #${editingSlot + 1} na ${score.label}`);
+      applyCorrectionToSlot(editingSlot, score, 'keypad_approx', false);
       setEditingSlot(null);
       return;
     }
@@ -848,6 +1600,16 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
           playsInline
           muted
           autoPlay
+          style={{ position: 'fixed', width: 1, height: 1, opacity: 0, pointerEvents: 'none' }}
+        />
+      )}
+      {videoTestUrl && (
+        <video
+          ref={testVideoRef}
+          src={videoTestUrl}
+          playsInline
+          muted
+          onLoadedData={handleVideoLoadedData}
           style={{ position: 'fixed', width: 1, height: 1, opacity: 0, pointerEvents: 'none' }}
         />
       )}
@@ -927,7 +1689,14 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
           <div className="dart-slots">
             {[0, 1, 2].map((idx) => {
               const dart = match.currentTurnDarts[idx];
+              const det = turnDetections[idx];
               const isEditing = editingSlot === idx;
+              const isAmbiguous = Boolean(
+                dart &&
+                  det &&
+                  !correctedSlots[idx] &&
+                  (det.wireDistanceMm < 2.5 || det.confidence < 0.72)
+              );
               return (
                 <button
                   key={idx}
@@ -935,7 +1704,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
                   id={`dart-slot-${idx + 1}`}
                   className={`dart-slot ${dart ? 'filled' : ''} ${
                     isEditing ? 'editing' : ''
-                  } ${match.turnBust && dart ? 'bust' : ''}`}
+                  } ${isAmbiguous ? 'ambiguous' : ''} ${match.turnBust && dart ? 'bust' : ''}`}
                   disabled={!dart}
                   onClick={() => {
                     if (!dart) return;
@@ -962,10 +1731,69 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
                         }`
                       : 'Czeka'}
                   </span>
+                  {isAmbiguous && det && (
+                    <span className="dart-slot-warn tabular">
+                      {det.wireDistanceMm < 2.5
+                        ? `Drut ${det.wireDistanceMm.toFixed(1)}mm`
+                        : `Pewn. ${Math.round(det.confidence * 100)}%`}
+                    </span>
+                  )}
                 </button>
               );
             })}
           </div>
+
+          {/* One-tap quick correction bar for close-to-wire / low-confidence darts */}
+          {(() => {
+            let targetIdx = -1;
+            for (let i = match.currentTurnDarts.length - 1; i >= 0; i--) {
+              const det = turnDetections[i];
+              if (
+                det &&
+                !correctedSlots[i] &&
+                det.neighborCandidates.length > 0 &&
+                (det.wireDistanceMm < 2.5 || det.confidence < 0.72)
+              ) {
+                targetIdx = i;
+                break;
+              }
+            }
+            if (targetIdx < 0) return null;
+            const det = turnDetections[targetIdx];
+            const cands = det.neighborCandidates.slice(0, 2);
+            return (
+              <div className="wire-suggest-bar" id="wire-suggest-bar">
+                <span>
+                  Lotka #{targetIdx + 1}{' '}
+                  {det.wireDistanceMm < 2.5
+                    ? `blisko drutu (${det.wireDistanceMm.toFixed(1)} mm)`
+                    : `niska pewność (${Math.round(det.confidence * 100)}%)`}
+                  {' '}— popraw:
+                </span>
+                <div className="wire-suggest-actions">
+                  {cands.map((cand) => (
+                    <button
+                      key={cand.label}
+                      type="button"
+                      className="wire-chip-btn"
+                      onClick={() => applyCorrectionToSlot(targetIdx, cand)}
+                    >
+                      {cand.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="btn-ghost btn-sm"
+                    style={{ padding: '4px 6px', fontSize: '0.72rem' }}
+                    onClick={() => setCorrectedSlots((prev) => ({ ...prev, [targetIdx]: true }))}
+                    aria-label="Zostaw wynik"
+                  >
+                    OK
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           {match.turnBust && (
             <div className="bust-banner">
@@ -1209,7 +2037,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
           </div>
         </div>
 
-        {mode === 'camera' && (cameraError || !cameraSession) ? (
+        {!videoTestUrl && mode === 'camera' && (cameraError || !cameraSession) ? (
           <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}>
             {cameraError && <div className="alert-box">{cameraError}</div>}
             <button
@@ -1230,7 +2058,7 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
               onClick={handleLiveCanvasClick}
               style={{
                 display: activeTab === 'live' ? 'block' : 'none',
-                cursor: mode === 'simulator' ? 'crosshair' : 'default',
+                cursor: mode === 'simulator' || pickTipSlot !== null ? 'crosshair' : 'default',
               }}
             />
 
@@ -1239,7 +2067,11 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
               width={WARP_SIZE}
               height={WARP_SIZE}
               className="vision-canvas"
-              style={{ display: activeTab === 'diagnostic' ? 'block' : 'none' }}
+              onClick={handleDiagCanvasClick}
+              style={{
+                display: activeTab === 'diagnostic' ? 'block' : 'none',
+                cursor: pickTipSlot !== null ? 'crosshair' : 'default',
+              }}
             />
 
             {activeTab === 'board' && (
@@ -1267,13 +2099,23 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
           </div>
         )}
 
-        {/* Technical shadow & confidence telemetry only shown when inspecting Diagnostyka or Simulator */}
-        {(activeTab === 'diagnostic' || mode === 'simulator') && (
+        {/* Technical shadow & confidence telemetry only shown when inspecting Diagnostyka, Simulator, or Video Test */}
+        {(activeTab === 'diagnostic' || mode === 'simulator' || Boolean(videoTestUrl)) && (
           <div className="vision-status-bar">
             <div className="telemetry-row">
               <span className="telemetry-chip">
                 Światło: <strong>{telemetry.lighting.statusLabel}</strong>
               </span>
+              {mode === 'camera' && !videoTestUrl && actualCamRes && (
+                <span className="telemetry-chip">
+                  Kamera: <strong>{actualCamRes}</strong>
+                </span>
+              )}
+              {mode === 'camera' && !videoTestUrl && cameraLockStatus && (
+                <span className="telemetry-chip">
+                  Blokada: <strong>{cameraLockStatus.details}</strong>
+                </span>
+              )}
               <span className="telemetry-chip shadow">
                 Odrzucony cień: <strong>{telemetry.lastShadowPixelsRejected} px</strong>
               </span>
@@ -1287,7 +2129,161 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
                   Pewność: <strong>{Math.round(telemetry.lastConfidence * 100)}%</strong>
                 </span>
               )}
+              {typeof telemetry.lastWireDistanceMm === 'number' && (
+                <span className="telemetry-chip">
+                  Do drutu: <strong>{telemetry.lastWireDistanceMm.toFixed(1)} mm</strong>
+                </span>
+              )}
+              <span className="telemetry-chip">
+                Silnik:{' '}
+                <strong>
+                  {backendStatus.onnxReady
+                    ? `ONNX (${backendStatus.provider === 'webgpu' ? 'WebGPU' : 'WASM'})`
+                    : 'Heurystyka'}
+                </strong>
+              </span>
             </div>
+          </div>
+        )}
+
+        {/* Stage 3: Video Test Harness & Active Learning Dataset Tools */}
+        <input
+          ref={videoInputRef}
+          type="file"
+          accept="video/mp4,video/quicktime,video/webm,video/*"
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            if (file) handleLoadVideoFile(file);
+          }}
+        />
+        {(activeTab === 'diagnostic' || Boolean(videoTestUrl)) && (
+          <div className="diag-tools-card">
+            {videoTestUrl && (
+              <div className="video-test-bar" id="video-test-bar">
+                <div className="video-test-head">
+                  <span className="video-test-name" title={videoTestName}>
+                    <Film size={13} style={{ verticalAlign: '-2px', marginRight: 5 }} />
+                    {videoTestName}
+                  </span>
+                  <span className="mono" style={{ fontSize: '0.72rem' }}>
+                    {formatVideoTime(videoTime)} / {formatVideoTime(videoDuration)}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  className="video-scrubber"
+                  min={0}
+                  max={Math.max(0.1, videoDuration)}
+                  step={0.033}
+                  value={Math.min(videoTime, Math.max(0.1, videoDuration))}
+                  onChange={(e) => void handleVideoSeek(parseFloat(e.target.value))}
+                />
+                <div className="video-test-controls">
+                  <button
+                    type="button"
+                    id="btn-video-play"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => void handleVideoTogglePlay()}
+                  >
+                    {videoPaused ? <Play size={13} /> : <Pause size={13} />}
+                    {videoPaused ? 'Odtwórz' : 'Pauza'}
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-video-step"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void handleVideoStepFrame()}
+                  >
+                    <StepForward size={13} /> +1 kl.
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={handleVideoSetEmptyRef}
+                  >
+                    Ustaw Ref
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={handleVideoAutoCalibrate}
+                  >
+                    Auto-kalibruj
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={handleExitVideoTest}
+                  >
+                    <X size={13} /> Zamknij wideo
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="diag-tools-row">
+              <button
+                type="button"
+                id="btn-test-video"
+                className="btn btn-secondary btn-sm"
+                onClick={() => videoInputRef.current?.click()}
+              >
+                <Film size={13} /> Testuj na nagraniu wideo (MP4/MOV/WebM)
+              </button>
+              <button
+                type="button"
+                id="btn-save-sample"
+                className="btn btn-secondary btn-sm"
+                onClick={handleSaveCurrentSample}
+              >
+                <Save size={13} /> Zapisz poprawny rzut
+              </button>
+              <button
+                type="button"
+                id="btn-pick-exact-tip"
+                className={`btn btn-sm ${pickTipSlot !== null ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => {
+                  if (pickTipSlot !== null) {
+                    setPickTipSlot(null);
+                    setEditingSlot(null);
+                  } else {
+                    handleStartPickExactTip();
+                  }
+                }}
+              >
+                <Crosshair size={13} />{' '}
+                {pickTipSlot !== null
+                  ? `Anuluj wskazanie (#${pickTipSlot + 1})`
+                  : 'Wskaż dokładny grot'}
+              </button>
+              {sampleCount > 0 && (
+                <>
+                  <button
+                    type="button"
+                    id="btn-export-samples"
+                    className="btn btn-brass btn-sm"
+                    onClick={() => void handleExportSamplesZip()}
+                  >
+                    <Download size={13} /> Eksportuj próbki (.zip · {sampleCount})
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-clear-samples"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => void handleClearSamples()}
+                  >
+                    <Trash2 size={13} /> Wyczyść
+                  </button>
+                </>
+              )}
+            </div>
+            {pickTipSlot !== null && (
+              <div style={{ fontSize: '0.75rem', color: 'var(--accent-brass)', marginTop: 6 }}>
+                Kliknij dokładnie miejsce wbicia grotu lotki #{pickTipSlot + 1} na podglądzie 440×440 — próbka zapisze się jako <code>exact_verified</code>.
+              </div>
+            )}
           </div>
         )}
 
@@ -1514,6 +2510,128 @@ export const LiveMatchView: React.FC<LiveMatchViewProps> = ({
                   }
                 />
               </label>
+
+              {/* Hybrid AI Backend Selector + Offline ONNX Upload */}
+              <div className="slider-field" style={{ paddingTop: 6, borderTop: '1px solid var(--border-subtle)' }}>
+                <div className="slider-head">
+                  <span>
+                    <Cpu size={12} style={{ verticalAlign: '-1px', marginRight: 5 }} />
+                    Silnik detekcji grotu
+                  </span>
+                  <span className="mono" style={{ fontSize: '0.72rem', color: backendStatus.onnxReady ? '#5be095' : 'var(--text-secondary)' }}>
+                    {backendStatus.onnxReady ? (backendStatus.provider === 'webgpu' ? 'WebGPU' : 'WASM') : 'Heurystyka'}
+                  </span>
+                </div>
+                <select
+                  id="select-cv-backend"
+                  className="select-input"
+                  value={backendPref}
+                  onChange={(e) => {
+                    const next = e.target.value as BackendPreference;
+                    setBackendPref(next);
+                    workerClientRef.current?.setBackendPreference(next);
+                    videoWorkerRef.current?.setBackendPreference(next);
+                  }}
+                >
+                  <option value="auto">Auto (ONNX + Heurystyka High-Res)</option>
+                  <option value="heuristic">Heurystyka High-Res (1080p)</option>
+                  <option value="onnx">ONNX DeepDarts / YOLO</option>
+                </select>
+                <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', marginTop: 3 }}>
+                  {backendStatus.statusText}
+                </div>
+                <input
+                  ref={onnxInputRef}
+                  type="file"
+                  accept=".onnx"
+                  style={{ display: 'none' }}
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file) return;
+                    const buffer = await file.arrayBuffer();
+                    if (buffer.byteLength <= 1024) {
+                      setLastBanner('Plik .onnx jest pusty lub uszkodzony.');
+                      return;
+                    }
+                    await saveUserOnnxModel(file.name, buffer);
+                    setCustomModelSaved(true);
+                    workerClientRef.current?.loadOnnxModel(file.name, buffer);
+                    videoWorkerRef.current?.loadOnnxModel(file.name, buffer);
+                    setLastBanner(`Wgrano model ${file.name} (zapisany offline w IndexedDB).`);
+                  }}
+                />
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                  <button
+                    type="button"
+                    id="btn-upload-onnx"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => onnxInputRef.current?.click()}
+                  >
+                    <Upload size={13} /> Wgraj model .onnx
+                  </button>
+                  {customModelSaved && (
+                    <button
+                      type="button"
+                      id="btn-delete-onnx"
+                      className="btn btn-ghost btn-sm"
+                      onClick={async () => {
+                        await deleteUserOnnxModel();
+                        setCustomModelSaved(false);
+                        workerClientRef.current?.unloadOnnxModel();
+                        videoWorkerRef.current?.unloadOnnxModel();
+                        setLastBanner('Usunięto własny model ONNX — przywrócono Heurystykę High-Res.');
+                      }}
+                    >
+                      <Trash2 size={13} /> Usuń model
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Active Learning Collector Toggle */}
+              <div className="slider-field" style={{ paddingTop: 6, borderTop: '1px solid var(--border-subtle)' }}>
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    fontSize: '0.82rem',
+                    color: 'var(--text-primary)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <span>Zbieraj próbki treningowe przy ręcznej poprawce</span>
+                  <input
+                    id="toggle-collect-samples"
+                    type="checkbox"
+                    checked={collectSamples}
+                    onChange={(e) => setCollectSamples(e.target.checked)}
+                  />
+                </label>
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginTop: 6 }}>
+                  <span className="mono" style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>
+                    Zebrane próbki: {sampleCount}
+                  </span>
+                  {sampleCount > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-brass btn-sm"
+                      onClick={() => void handleExportSamplesZip()}
+                    >
+                      <Download size={13} /> Eksportuj (.zip)
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => videoInputRef.current?.click()}
+                  >
+                    <Film size={13} /> Testuj wideo
+                  </button>
+                </div>
+              </div>
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
               <button type="button" className="btn btn-primary btn-sm" onClick={handleCalibrateConditions}>
